@@ -1,0 +1,33 @@
+[project]
+name = "morse-codegen"
+version = "0.1.0"
+description = "Amateur radio Morse code audio generator with noise and fading"
+requires-python = ">=3.14"
+dependencies = [
+    "numpy>=2.0.0",
+    "sounddevice>=0.5.0",
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=1.15.0",
+    "pytest>=9.0.0",
+    "ruff>=0.15.0",
+]
+
+[tool.ruff]
+line-length = 79
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "C901"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
