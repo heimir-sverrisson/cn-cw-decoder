@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Amateur radio Morse code audio generator with noise and fading"
 requires-python = ">=3.14"
 dependencies = [
+    "matplotlib>=3.9.0",
     "numpy>=2.0.0",
     "sounddevice>=0.5.0",
 ]
