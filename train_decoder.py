@@ -586,7 +586,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Compute device: auto, cuda, or cpu (default: auto).",
     )
+    parser.add_argument(
+        "--channels",
+        type=int,
+        default=128,
+        help="TCN channel width (default: 128; use 64 for DE10-Lite M9K).",
+    )
+    parser.add_argument(
+        "--dilations",
+        type=str,
+        default="1,2,4,8,16,32,64,128",
+        help="Comma-separated TCN dilations (default: 1,2,4,8,16,32,64,128).",
+    )
     return parser
+
+
+def parse_dilations(spec: str) -> tuple[int, ...]:
+    """Parse comma-separated positive integer dilations string."""
+    parts = [p.strip() for p in spec.split(",") if p.strip()]
+    if not parts:
+        raise ValueError("Dilations string must not be empty")
+    vals = tuple(int(p) for p in parts)
+    if any(v < 1 for v in vals):
+        raise ValueError(f"All dilations must be >= 1, got {vals}")
+    return vals
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -609,7 +632,11 @@ def main(argv: list[str] | None = None) -> int:
         num_workers=args.workers,
         device=args.device,
     )
-    train_model(cfg)
+    tcn_cfg = TcnConfig(
+        channels=args.channels,
+        dilations=parse_dilations(args.dilations),
+    )
+    train_model(cfg, tcn_config=tcn_cfg)
     return 0
 
 

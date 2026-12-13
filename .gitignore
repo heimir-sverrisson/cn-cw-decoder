@@ -8,4 +8,15 @@ __pycache__/
 *.wav.gz
 dataset/
 checkpoints/
+checkpoints_de10/
 fpga_export/
+fpga_export_de10/
+de10/rom/*.hex
+de10/rom/*.json
+de10/db/
+de10/incremental_db/
+de10/output_files/
+de10/*.qpf
+de10/*.qsf
+de10/*.rpt
+de10/*.chg

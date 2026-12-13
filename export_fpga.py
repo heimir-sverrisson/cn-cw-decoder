@@ -1207,6 +1207,10 @@ def export_rtl_weights(
     )
     npz_dict["block_res_mult_i16"] = res_mults
     npz_dict["block_res_shift_i32"] = res_shifts
+    npz_dict["dilations_i32"] = np.array(
+        int8_model.config.dilations,
+        dtype=np.int32,
+    )
     c_sections.append(
         _format_c_array("int16_t", "cw_block_res_mult", res_mults)
     )
