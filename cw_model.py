@@ -320,6 +320,10 @@ class CausalCwTcn(nn.Module):
             kernel_size=1,
             bias=True,
         )
+        assert self.head.bias is not None
+        nn.init.zeros_(self.head.bias)
+        with torch.no_grad():
+            self.head.bias[0] = 3.0
 
     @property
     def config(self) -> TcnConfig:
@@ -448,6 +452,9 @@ class CausalCwConvGru(nn.Module):
             self._cfg.gru_hidden,
             self._cfg.vocab_size,
         )
+        nn.init.zeros_(self.head.bias)
+        with torch.no_grad():
+            self.head.bias[0] = 3.0
 
     @property
     def config(self) -> ConvGruConfig:
