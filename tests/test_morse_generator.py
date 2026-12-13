@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import math
 import os
@@ -9,7 +10,7 @@ import threading
 import time
 import wave
 from pathlib import Path
-from typing import TextIO, cast
+from typing import IO, TextIO, cast
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -18,10 +19,13 @@ from numpy.typing import NDArray
 
 from morse_generator import (
     DEFAULT_DAH_RATIO,
+    DEFAULT_GZIP_COMPRESSLEVEL,
     DEFAULT_SAMPLE_RATE,
     DEFAULT_TONE_HZ,
     DEFAULT_WPM,
+    MAX_WPM,
     MORSE_CODE_TABLE,
+    AudioSpan,
     MorseCodeGenerator,
     SoundDeviceSink,
     main,
@@ -99,8 +103,18 @@ def test_default_parameters_and_mutations() -> None:
 
     gen.wpm = 3.0
     assert gen.wpm == 3.0
-    gen.wpm = 30.0
-    assert gen.wpm == 30.0
+    gen.wpm = 35.0
+    assert gen.wpm == 35.0
+    gen.wpm = MAX_WPM
+    assert gen.wpm == 40.0
+    assert gen.initial_fading_phase == 0.0
+    assert gen.gzip_compresslevel == DEFAULT_GZIP_COMPRESSLEVEL == 6
+    gen.initial_fading_phase = math.pi
+    assert gen.initial_fading_phase == math.pi
+    gen.initial_fading_phase = None
+    assert gen.initial_fading_phase is None
+    gen.gzip_compresslevel = 9
+    assert gen.gzip_compresslevel == 9
     gen.tone_hz = 600.0
     assert gen.tone_hz == 600.0
     gen.dah_ratio = 3.5
@@ -120,9 +134,16 @@ def test_parameter_validation_errors() -> None:
     with pytest.raises(ValueError, match="wpm"):
         MorseCodeGenerator(wpm=2.9, speaker_enabled=False)
     with pytest.raises(ValueError, match="wpm"):
-        MorseCodeGenerator(wpm=30.1, speaker_enabled=False)
+        MorseCodeGenerator(wpm=40.1, speaker_enabled=False)
     with pytest.raises(ValueError, match="finite"):
         MorseCodeGenerator(wpm=math.nan, speaker_enabled=False)
+    with pytest.raises(ValueError, match="initial_fading_phase"):
+        MorseCodeGenerator(
+            initial_fading_phase=math.inf,
+            speaker_enabled=False,
+        )
+    with pytest.raises(ValueError, match="gzip_compresslevel"):
+        MorseCodeGenerator(gzip_compresslevel=10, speaker_enabled=False)
     with pytest.raises(ValueError, match="tone_hz"):
         MorseCodeGenerator(tone_hz=0.0, speaker_enabled=False)
     with pytest.raises(ValueError, match="tone_hz"):
@@ -169,9 +190,9 @@ def test_character_set_coverage() -> None:
     assert samples.size == expected.size
 
 
-@pytest.mark.parametrize("wpm", [3.0, 20.0, 30.0])
+@pytest.mark.parametrize("wpm", [3.0, 20.0, 35.0, 40.0])
 def test_wpm_and_paris_timing(wpm: float) -> None:
-    """Verify PARIS dot duration and word spacing from 3 WPM to 30 WPM."""
+    """Verify PARIS dot duration and word spacing from 3 WPM to 40 WPM."""
     rate = 44100
     gen = MorseCodeGenerator(wpm=wpm, sample_rate=rate, speaker_enabled=False)
     dot_samples = int(round((1.2 / wpm) * rate))
@@ -452,3 +473,163 @@ def test_transmit_stdin_in_memory_streams_and_cli(tmp_path: Path) -> None:
     )
     assert rc == 0
     assert out_wav.exists()
+
+
+def test_gzip_wav_output_and_8khz_cli(tmp_path: Path) -> None:
+    """Verify .wav.gz compression, 8 kHz 35 WPM output, and CLI round-trip."""
+    gz_path = tmp_path / "qso_8k.wav.gz"
+    raw_path = tmp_path / "qso_8k.wav"
+    text = "CQ CQ DE W1ANT = RST 579 K"
+
+    gen = MorseCodeGenerator(
+        wpm=35.0,
+        tone_hz=700.0,
+        sample_rate=8000,
+        speaker_enabled=False,
+    )
+    gen.transmit_text(text, output_file=gz_path)
+    gen.reset_state()
+    gen.transmit_text(text, output_file=raw_path)
+
+    assert gz_path.is_file()
+    assert gz_path.read_bytes()[:2] == b"\x1f\x8b"
+    assert gz_path.stat().st_size < raw_path.stat().st_size
+
+    with (
+        gzip.open(gz_path, "rb") as gz_in,
+        wave.open(cast(IO[bytes], gz_in), "rb") as reader,
+    ):
+        assert reader.getframerate() == 8000
+        assert reader.getnchannels() == 1
+        assert reader.getsampwidth() == 2
+        gz_pcm = np.frombuffer(
+            reader.readframes(reader.getnframes()),
+            dtype="<i2",
+        )
+    _, raw_float = _read_wav_float(raw_path)
+    gz_float = gz_pcm.astype(np.float32) / 32767.0
+    assert gz_float.size == raw_float.size
+    assert float(np.max(np.abs(gz_float - raw_float))) == 0.0
+
+    cli_in = tmp_path / "in35.txt"
+    cli_gz = tmp_path / "cli_out.wav.gz"
+    cli_in.write_text("TU 73", encoding="utf-8")
+    rc = main(
+        [
+            "--wpm",
+            "35",
+            "--tone",
+            "700",
+            "--sample-rate",
+            "8000",
+            "--no-speaker",
+            "--input",
+            str(cli_in),
+            "--output",
+            str(cli_gz),
+        ]
+    )
+    assert rc == 0
+    assert cli_gz.read_bytes()[:2] == b"\x1f\x8b"
+
+
+def test_initial_fading_phase_control() -> None:
+    """Verify explicit and seeded-random initial QSB fading phases."""
+    rate = 8000
+    gen_trough = MorseCodeGenerator(
+        wpm=10.0,
+        tone_hz=700.0,
+        fading_db=10.0,
+        fading_period=2.0,
+        sample_rate=rate,
+        initial_fading_phase=math.pi,
+        speaker_enabled=False,
+    )
+    audio = gen_trough.synthesize_text("000")
+    win = int(0.04 * rate)
+    # At phase=pi, t~0 starts in the -10 dB trough and t~1.0 s hits the peak.
+    start_seg = audio[int(0.02 * rate) : int(0.02 * rate) + win]
+    peak_seg = audio[int(0.98 * rate) : int(0.98 * rate) + win]
+    rms_start = float(np.sqrt(np.mean(np.square(start_seg, dtype=np.float64))))
+    rms_peak = float(np.sqrt(np.mean(np.square(peak_seg, dtype=np.float64))))
+    atten_db = 20.0 * math.log10(rms_peak / rms_start)
+    assert 9.2 <= atten_db <= 10.6
+
+    gen_rand_a = MorseCodeGenerator(
+        wpm=15.0,
+        fading_db=8.0,
+        fading_period=4.0,
+        sample_rate=rate,
+        seed=777,
+        initial_fading_phase=None,
+        speaker_enabled=False,
+    )
+    gen_rand_b = MorseCodeGenerator(
+        wpm=15.0,
+        fading_db=8.0,
+        fading_period=4.0,
+        sample_rate=rate,
+        seed=777,
+        initial_fading_phase=None,
+        speaker_enabled=False,
+    )
+    assert np.array_equal(
+        gen_rand_a.synthesize_text("CQ"),
+        gen_rand_b.synthesize_text("CQ"),
+    )
+
+
+def test_synthesize_and_transmit_with_spans(tmp_path: Path) -> None:
+    """Verify word/line sample spans match synthesized and transmitted PCM."""
+    text = "CQ # DE\nW1ANT K\n\nTU 73"
+    gen_a = MorseCodeGenerator(
+        wpm=20.0,
+        tone_hz=700.0,
+        snr_db=12.0,
+        sample_rate=8000,
+        seed=123,
+        speaker_enabled=False,
+    )
+    gen_b = MorseCodeGenerator(
+        wpm=20.0,
+        tone_hz=700.0,
+        snr_db=12.0,
+        sample_rate=8000,
+        seed=123,
+        speaker_enabled=False,
+    )
+    samples_span, spans = gen_a.synthesize_with_spans(text)
+    samples_plain = gen_b.synthesize_text(text)
+    assert np.array_equal(samples_span, samples_plain)
+
+    expected_meta = [
+        ("CQ", 0),
+        ("DE", 0),
+        ("W1ANT", 1),
+        ("K", 1),
+        ("TU", 3),
+        ("73", 3),
+    ]
+    assert [(s.text, s.line_index) for s in spans] == expected_meta
+    assert spans[0].start_sample == 0
+    assert spans[-1].end_sample == samples_span.size
+
+    clean_gen = MorseCodeGenerator(
+        wpm=20.0,
+        tone_hz=700.0,
+        sample_rate=8000,
+        speaker_enabled=False,
+    )
+    dot_n = int(round(clean_gen.dot_duration * clean_gen.sample_rate))
+    for idx, span in enumerate(spans):
+        assert isinstance(span, AudioSpan)
+        word_len = clean_gen.synthesize_text(span.text).size
+        assert (span.end_sample - span.start_sample) == word_len
+        if idx > 0:
+            gap = span.start_sample - spans[idx - 1].end_sample
+            assert gap == 7 * dot_n
+
+    gz_out = tmp_path / "spanned.wav.gz"
+    tx_spans = clean_gen.transmit_text_with_spans(text, output_file=gz_out)
+    assert tx_spans == spans
+    assert gz_out.is_file()

@@ -287,3 +287,43 @@ def test_cli_entry_point_headless(tmp_path: Path) -> None:
     )
     assert rc == 0
     assert png_path.is_file()
+
+
+def test_gzip_wav_loading_and_8khz_spectrogram(tmp_path: Path) -> None:
+    """Verify load_wav_mono and WavSpectrogram read 8 kHz .wav.gz files."""
+    gz_path = tmp_path / "sample_8k.wav.gz"
+    gen = MorseCodeGenerator(
+        wpm=35.0,
+        tone_hz=700.0,
+        sample_rate=8000,
+        speaker_enabled=False,
+        output_file=gz_path,
+    )
+    gen.transmit_text("CQ DE W1ANT K")
+
+    rate, mono = load_wav_mono(gz_path)
+    assert rate == 8000
+    assert mono.size > 0
+
+    viewer = WavSpectrogram(
+        gz_path,
+        window_ms=16.0,
+        hop_ms=8.0,
+        min_freq_hz=500.0,
+        max_freq_hz=1000.0,
+        n_fft=256,
+    )
+    data = viewer.compute_stft()
+    assert data.sample_rate == 8000
+    assert data.window_samples == 128
+    assert data.hop_samples == 64
+
+    features = viewer.get_lstm_features()
+    peak_bin = int(np.argmax(np.max(features, axis=0)))
+    peak_hz = float(data.frequencies_hz[peak_bin])
+    assert abs(peak_hz - 700.0) <= 32.0
+
+    png_out = tmp_path / "gz_spec.png"
+    rc = main([str(gz_path), "--save", str(png_out), "--no-show"])
+    assert rc == 0
+    assert png_out.is_file()

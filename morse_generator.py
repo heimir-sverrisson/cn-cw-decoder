@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import gzip
 import io
 import logging
 import math
 import os
 import select
+import shutil
 import sys
+import tempfile
 import termios
 import threading
 import time
@@ -17,9 +20,10 @@ import tty
 import wave
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
-from typing import Final, Literal, Protocol, TextIO
+from typing import IO, Final, Literal, Protocol, TextIO, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -27,11 +31,13 @@ from numpy.typing import NDArray
 logger = logging.getLogger(__name__)
 
 MIN_WPM: Final[float] = 3.0
-MAX_WPM: Final[float] = 30.0
+MAX_WPM: Final[float] = 40.0
 DEFAULT_WPM: Final[float] = 20.0
 DEFAULT_TONE_HZ: Final[float] = 800.0
 DEFAULT_DAH_RATIO: Final[float] = 3.0
 DEFAULT_SAMPLE_RATE: Final[int] = 44100
+DEFAULT_GZIP_COMPRESSLEVEL: Final[int] = 6
+GZIP_SPOOL_MAX_BYTES: Final[int] = 32 * 1024 * 1024
 BASE_CARRIER_AMPLITUDE: Final[float] = 0.5
 KEY_RAMP_SECONDS: Final[float] = 0.005
 
@@ -134,6 +140,128 @@ class SoundDeviceSink:
         self._stream.close()
 
 
+@dataclass(frozen=True)
+class AudioSpan:
+    """Sample-accurate boundary for one encoded word in synthesized audio."""
+
+    text: str
+    start_sample: int
+    end_sample: int
+    line_index: int
+
+
+class _WavWriterProtocol(Protocol):
+    """Internal protocol for plain .wav and compressed .wav.gz writers."""
+
+    def writeframes(self, data: bytes) -> None:
+        """Append packed little-endian 16-bit PCM frame bytes."""
+
+    def close(self) -> None:
+        """Finalize WAV headers and close underlying file streams."""
+
+
+class _GzipWavWriter:
+    """Seekable spooled WAV builder that flushes sequentially to .wav.gz."""
+
+    def __init__(
+        self,
+        target_file: Path,
+        sample_rate: int,
+        compresslevel: int,
+    ) -> None:
+        self._target_file: Path = target_file
+        self._compresslevel: int = compresslevel
+        self._closed: bool = False
+        self._spool: tempfile.SpooledTemporaryFile[bytes] = (
+            tempfile.SpooledTemporaryFile(
+                max_size=GZIP_SPOOL_MAX_BYTES,
+                mode="w+b",
+            )
+        )
+        wav_obj = wave.open(cast(IO[bytes], self._spool), "wb")
+        wav_obj.setnchannels(1)
+        wav_obj.setsampwidth(2)
+        wav_obj.setframerate(sample_rate)
+        self._wav: wave.Wave_write = wav_obj
+
+    def writeframes(self, data: bytes) -> None:
+        """Write raw 16-bit PCM bytes into the spooled WAV container."""
+        self._wav.writeframes(data)
+
+    def close(self) -> None:
+        """Patch RIFF headers in spool and compress sequentially to disk."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._wav.close()
+            self._spool.seek(0)
+            with gzip.open(
+                self._target_file,
+                "wb",
+                compresslevel=self._compresslevel,
+            ) as gz_out:
+                shutil.copyfileobj(self._spool, gz_out, length=65536)
+        finally:
+            self._spool.close()
+
+
+class _SpanAccumulator:
+    """Track word-level sample offsets while streaming character segments."""
+
+    def __init__(self) -> None:
+        self.spans: list[AudioSpan] = []
+        self._total_samples: int = 0
+        self._line_index: int = 0
+        self._word_chars: list[str] = []
+        self._word_start: int = 0
+        self._word_end: int = 0
+
+    def on_whitespace(self, char: str) -> None:
+        """Flush any active word span and advance line index on newline."""
+        self.flush_word()
+        if char == "\n":
+            self._line_index += 1
+
+    def on_encoded_char(
+        self,
+        upper_char: str,
+        segments: list[NDArray[np.float32]],
+        had_leading_gap: bool,
+    ) -> None:
+        """Advance sample counters across leading gap and tone segments."""
+        if not segments:
+            return
+        if had_leading_gap:
+            gap_len = int(segments[0].size)
+            char_len = sum(int(seg.size) for seg in segments[1:])
+        else:
+            gap_len = 0
+            char_len = sum(int(seg.size) for seg in segments)
+
+        char_start = self._total_samples + gap_len
+        char_end = char_start + char_len
+        self._total_samples = char_end
+
+        if not self._word_chars:
+            self._word_start = char_start
+        self._word_chars.append(upper_char)
+        self._word_end = char_end
+
+    def flush_word(self) -> None:
+        """Emit an AudioSpan if characters were collected for a word."""
+        if self._word_chars:
+            self.spans.append(
+                AudioSpan(
+                    text="".join(self._word_chars),
+                    start_sample=self._word_start,
+                    end_sample=self._word_end,
+                    line_index=self._line_index,
+                )
+            )
+            self._word_chars = []
+
+
 def _validate_finite(name: str, value: float) -> float:
     """Ensure a numeric parameter is finite."""
     val = float(value)
@@ -167,6 +295,8 @@ class MorseCodeGenerator:
         speaker_sink_factory: (
             Callable[[int], AudioOutputSink] | None
         ) = None,
+        initial_fading_phase: float | None = 0.0,
+        gzip_compresslevel: int = DEFAULT_GZIP_COMPRESSLEVEL,
     ) -> None:
         if sample_rate < 8000:
             raise ValueError(
@@ -181,7 +311,10 @@ class MorseCodeGenerator:
         self._snr_db: float | None = None
         self._fading_db: float = 0.0
         self._fading_period: float = 0.0
+        self._initial_fading_phase: float | None = 0.0
+        self._gzip_compresslevel: int = DEFAULT_GZIP_COMPRESSLEVEL
 
+        self._rng: np.random.Generator = np.random.default_rng(seed)
         self.wpm = wpm
         self.tone_hz = tone_hz
         self.dah_ratio = dah_ratio
@@ -189,8 +322,8 @@ class MorseCodeGenerator:
         self.snr_db = snr_db
         self.fading_db = fading_db
         self.fading_period = fading_period
+        self.gzip_compresslevel = gzip_compresslevel
 
-        self._rng: np.random.Generator = np.random.default_rng(seed)
         self._sink_factory: Callable[[int], AudioOutputSink] = (
             speaker_sink_factory
             if speaker_sink_factory is not None
@@ -199,12 +332,13 @@ class MorseCodeGenerator:
 
         self._tone_phase: float = 0.0
         self._fading_phase: float = 0.0
+        self.initial_fading_phase = initial_fading_phase
         self._pending_gap: GapKind = "none"
         self._stop_event: threading.Event = threading.Event()
 
         self._context_depth: int = 0
         self._speaker_sink: AudioOutputSink | None = None
-        self._wav_writer: wave.Wave_write | None = None
+        self._wav_writer: _WavWriterProtocol | None = None
 
     @property
     def sample_rate(self) -> int:
@@ -307,6 +441,34 @@ class MorseCodeGenerator:
         self._fading_period = val
 
     @property
+    def initial_fading_phase(self) -> float | None:
+        """Initial QSB phase in radians, or None for seeded random phase."""
+        return self._initial_fading_phase
+
+    @initial_fading_phase.setter
+    def initial_fading_phase(self, value: float | None) -> None:
+        if value is None:
+            self._initial_fading_phase = None
+        else:
+            val = _validate_finite("initial_fading_phase", value)
+            self._initial_fading_phase = val
+        self._fading_phase = self._resolve_fading_phase()
+
+    @property
+    def gzip_compresslevel(self) -> int:
+        """Gzip compression level (0-9) used when writing .wav.gz files."""
+        return self._gzip_compresslevel
+
+    @gzip_compresslevel.setter
+    def gzip_compresslevel(self, value: int) -> None:
+        level = int(value)
+        if not (0 <= level <= 9):
+            raise ValueError(
+                f"gzip_compresslevel must be in 0..9, got {value}"
+            )
+        self._gzip_compresslevel = level
+
+    @property
     def dot_duration(self) -> float:
         """Duration of a single dot element in seconds (1.2 / wpm)."""
         return 1.2 / self._wpm
@@ -341,9 +503,15 @@ class MorseCodeGenerator:
     def reset_state(self) -> None:
         """Reset oscillator phases, spacing state, and stop flag."""
         self._tone_phase = 0.0
-        self._fading_phase = 0.0
+        self._fading_phase = self._resolve_fading_phase()
         self._pending_gap = "none"
         self._stop_event.clear()
+
+    def _resolve_fading_phase(self) -> float:
+        """Return starting QSB phase in [0, 2*pi) from setting or RNG."""
+        if self._initial_fading_phase is None:
+            return float(self._rng.uniform(0.0, 2.0 * math.pi))
+        return float(self._initial_fading_phase % (2.0 * math.pi))
 
     def close(self) -> None:
         """Close active speaker stream and finalize any open WAV file."""
@@ -385,15 +553,31 @@ class MorseCodeGenerator:
 
     def synthesize_text(self, text: str) -> NDArray[np.float32]:
         """Synthesize Morse audio for text into a mono float32 numpy array."""
+        samples, _ = self.synthesize_with_spans(text)
+        return samples
+
+    def synthesize_with_spans(
+        self,
+        text: str,
+    ) -> tuple[NDArray[np.float32], list[AudioSpan]]:
+        """Synthesize Morse audio and sample-accurate word/line spans."""
         chunks: list[NDArray[np.float32]] = []
+        tracker = _SpanAccumulator()
         self._pending_gap = "none"
         for ch in text:
-            for segment in self._iter_char_segments(ch):
-                chunks.append(segment)
+            had_gap = self._pending_gap != "none"
+            segments = self._iter_char_segments(ch)
+            if ch.isspace():
+                tracker.on_whitespace(ch)
+                continue
+            if segments:
+                tracker.on_encoded_char(ch.upper(), segments, had_gap)
+                chunks.extend(segments)
+        tracker.flush_word()
         self._pending_gap = "none"
         if not chunks:
-            return np.zeros(0, dtype=np.float32)
-        return np.concatenate(chunks)
+            return np.zeros(0, dtype=np.float32), tracker.spans
+        return np.concatenate(chunks), tracker.spans
 
     def transmit_text(
         self,
@@ -403,6 +587,31 @@ class MorseCodeGenerator:
         """Generate and output Morse audio for an in-memory text string."""
         with self._managed_session(output_file):
             self._emit_chunk(text)
+
+    def transmit_text_with_spans(
+        self,
+        text: str,
+        output_file: str | Path | None = None,
+    ) -> list[AudioSpan]:
+        """Transmit text to outputs (.wav/.wav.gz/speaker) and return spans."""
+        tracker = _SpanAccumulator()
+        with self._managed_session(output_file):
+            for ch in text:
+                if self._stop_event.is_set():
+                    break
+                had_gap = self._pending_gap != "none"
+                segments = self._iter_char_segments(ch)
+                if ch.isspace():
+                    tracker.on_whitespace(ch)
+                    continue
+                if segments:
+                    tracker.on_encoded_char(ch.upper(), segments, had_gap)
+                    for segment in segments:
+                        if self._stop_event.is_set():
+                            break
+                        self._write_samples(segment)
+            tracker.flush_word()
+        return tracker.spans
 
     def transmit_file(
         self,
@@ -462,15 +671,22 @@ class MorseCodeGenerator:
                 self.close()
 
     def _open_outputs(self, target_file: Path | None) -> None:
-        """Open speaker sink and/or WAV file writer for transmission."""
+        """Open speaker sink and/or WAV (.wav or .wav.gz) file writer."""
         self.close()
         if target_file is not None:
             target_file.parent.mkdir(parents=True, exist_ok=True)
-            wav_obj = wave.open(str(target_file), "wb")
-            wav_obj.setnchannels(1)
-            wav_obj.setsampwidth(2)
-            wav_obj.setframerate(self._sample_rate)
-            self._wav_writer = wav_obj
+            if target_file.name.lower().endswith(".gz"):
+                self._wav_writer = _GzipWavWriter(
+                    target_file=target_file,
+                    sample_rate=self._sample_rate,
+                    compresslevel=self._gzip_compresslevel,
+                )
+            else:
+                wav_obj = wave.open(str(target_file), "wb")
+                wav_obj.setnchannels(1)
+                wav_obj.setsampwidth(2)
+                wav_obj.setframerate(self._sample_rate)
+                self._wav_writer = wav_obj
         if self._speaker_enabled:
             self._speaker_sink = self._sink_factory(self._sample_rate)
 
@@ -690,7 +906,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--wpm",
         type=float,
         default=DEFAULT_WPM,
-        help="Speed in words per minute (3 to 30, default: 20).",
+        help="Speed in words per minute (3 to 40, default: 20).",
     )
     parser.add_argument(
         "-t",
@@ -718,7 +934,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--output",
         type=Path,
         default=None,
-        help="Optional output WAV file path.",
+        help="Optional output WAV file path (.wav or .wav.gz).",
+    )
+    parser.add_argument(
+        "--sample-rate",
+        type=int,
+        default=DEFAULT_SAMPLE_RATE,
+        help="Audio sample rate in Hz (>= 8000, default: 44100).",
     )
     parser.add_argument(
         "--no-speaker",
@@ -758,6 +980,7 @@ def main(argv: list[str] | None = None) -> int:
         snr_db=args.snr,
         fading_db=args.fading_db,
         fading_period=args.fading_period,
+        sample_rate=args.sample_rate,
     )
     try:
         if args.input is not None:

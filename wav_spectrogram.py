@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import math
 import threading
 import wave
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Literal
+from typing import IO, Final, Literal, cast
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -87,18 +88,43 @@ def _decode_pcm24(raw_bytes: bytes) -> NDArray[np.float32]:
     return (i32.astype(np.float32)) / 8388608.0
 
 
+def _is_gzip_file(path: Path) -> bool:
+    """Return True if path begins with the two-byte gzip magic header."""
+    with path.open("rb") as probe:
+        return probe.read(2) == b"\x1f\x8b"
+
+
+def _read_wave_stream(
+    reader: wave.Wave_read,
+) -> tuple[int, int, int, int, bytes]:
+    """Extract PCM metadata and raw frame bytes from an open Wave_read."""
+    channels = reader.getnchannels()
+    sampwidth = reader.getsampwidth()
+    sample_rate = reader.getframerate()
+    num_frames = reader.getnframes()
+    raw = reader.readframes(num_frames)
+    return channels, sampwidth, sample_rate, num_frames, raw
+
+
 def load_wav_mono(wav_path: str | Path) -> tuple[int, NDArray[np.float32]]:
-    """Read a PCM .wav file and return (sample_rate, mono_float32_samples)."""
+    """Read a PCM .wav or .wav.gz file and return (rate, float32_samples)."""
     path = Path(wav_path)
     if not path.is_file():
         raise FileNotFoundError(f"WAV file not found: {path}")
 
-    with wave.open(str(path), "rb") as reader:
-        channels = reader.getnchannels()
-        sampwidth = reader.getsampwidth()
-        sample_rate = reader.getframerate()
-        num_frames = reader.getnframes()
-        raw = reader.readframes(num_frames)
+    if _is_gzip_file(path):
+        with (
+            gzip.open(path, "rb") as gz_file,
+            wave.open(cast(IO[bytes], gz_file), "rb") as reader,
+        ):
+            channels, sampwidth, sample_rate, num_frames, raw = (
+                _read_wave_stream(reader)
+            )
+    else:
+        with wave.open(str(path), "rb") as reader:
+            channels, sampwidth, sample_rate, num_frames, raw = (
+                _read_wave_stream(reader)
+            )
 
     if num_frames == 0 or len(raw) == 0:
         raise ValueError(f"WAV file contains no audio samples: {path}")
@@ -443,7 +469,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "wav_file",
         type=Path,
-        help="Input .wav file path.",
+        help="Input .wav or .wav.gz file path.",
     )
     parser.add_argument(
         "-w",
