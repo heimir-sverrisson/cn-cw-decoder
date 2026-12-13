@@ -1,0 +1,11 @@
+Write a Python class that can be used to generate Morse code. The following
+  parameters need to be easily varied: Speed from 3 wpm to 30 wpm, default 20
+  wpm. The tone generated in Hz, default 800 Hz. The ratio between dots and
+  dahs, default 3. The audio generated should be by default sent to the speaker
+  but also sent to a file. In addition the output can optionally contain white
+  noise given in dB of Signal-to-Noise ratio. Default noise is off. Also
+  implement fading of the signal (not the noise) where amplitude is given in dB
+  and fading period in seconds. Default is no fading. The code should implement
+  the ASCII alphabet, numbers and all common punctuation signs used in amateur
+  radio. The content to transmit can be taken from a file or read from standard
+  input, pausing the generation if no data is available.

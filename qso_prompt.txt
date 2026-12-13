@@ -1,0 +1,5 @@
+Create a text from a typical cw qso made by two amateur radio stations. 
+Include both sides, with the first one starting by sending cq and the 
+second answering their call. 
+Have the stations exchange call signs and signal reports and optionally 
+include their qth (city), first name, weather (wx) and station equipment.

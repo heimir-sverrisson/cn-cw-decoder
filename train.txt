@@ -1,0 +1,11 @@
+I would like to use qso's in the @samples directory together with the 
+morse_generator.py to train a neural network to decode morse code into text.
+Later I want to be able to transfer the model to an FPGA for fast inference.
+For the training I would like to have the code speed mostly around 20 wpm but 
+all the way down to 5 and up to 35. The tone should be around 700 Hz but down
+to 650 and up to 850 Hz. The ratio should be mostly 3 but occational senders at
+about 2.5 and 3.5. SNR can be anything between -10 dB and up to 25 dB with
+most samples above 15 db. Fading can vary between 5 dB and 10 dB with fading
+period 10-20 seconds. When creating .wav files from the text the .wav file
+should be compressed, i.e. with gzip, to reduce disk space.
+Start by creating a plan for this work and write it to plan.md.
