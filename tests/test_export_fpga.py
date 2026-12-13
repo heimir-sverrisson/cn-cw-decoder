@@ -109,6 +109,18 @@ def test_int8_bit_exact_streaming_and_onnx_validity(tmp_path: Path) -> None:
     stream_logits = np.concatenate(chunks_out, axis=1)
     assert np.array_equal(stream_logits, full_logits)
 
+    fast_cpu = int8_tcn.forward_float_features(
+        feats_f32,
+        device=torch.device("cpu"),
+    )
+    assert np.array_equal(fast_cpu, full_logits)
+    if torch.cuda.is_available():
+        fast_gpu = int8_tcn.forward_float_features(
+            feats_f32,
+            device=torch.device("cuda"),
+        )
+        assert np.array_equal(fast_gpu, full_logits)
+
     # Export and check ONNX batch + streaming step graphs.
     batch_onnx, stream_onnx = export_onnx_models(folded, tmp_path / "onnx")
     b_proto = onnx.load(str(batch_onnx))

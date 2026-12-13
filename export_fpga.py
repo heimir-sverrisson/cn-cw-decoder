@@ -7,7 +7,9 @@ import json
 import logging
 import math
 import warnings
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal, cast
@@ -543,57 +545,111 @@ def _quantize_conv_layer(
     )
 
 
-def _run_int_conv1d(
-    x_q: NDArray[np.int32],
+@contextmanager
+def _exact_ieee_fp32_matmul() -> Iterator[None]:
+    """Disable CUDA TF32 truncation so <=24-bit integer MACs stay bit-exact."""
+    prev_mm = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_mm
+        torch.backends.cudnn.allow_tf32 = prev_cudnn
+
+
+@dataclass(frozen=True)
+class _CachedConvTensors:
+    """Pre-converted device tensors for zero-copy exact integer conv1d."""
+
+    weight_flt: Tensor
+    bias_i64: Tensor
+    mult_i64: Tensor
+    compute_dtype: torch.dtype
+
+
+def _prepare_conv_tensors(
     params: Int8ConvParams,
-    history: NDArray[np.int8] | None = None,
-) -> tuple[NDArray[np.int32], NDArray[np.int8]]:
-    """Bit-exact integer Conv1d + INT32 bias + DSP48 dyadic requantization."""
-    t_len = x_q.shape[2]
+    device: torch.device,
+) -> _CachedConvTensors:
+    """Upload INT8 weights, INT32 bias, and INT16 mults to target device."""
+    fan_in = int(params.weight_i8.shape[1]) * int(params.weight_i8.shape[2])
+    max_dot = fan_in * 127 * 127
+    # IEEE-754 float32 is 100% exact for all integers in [-2^24, 2^24].
+    dt = torch.float32 if max_dot < (1 << 24) else torch.float64
+    w_t = torch.from_numpy(params.weight_i8).to(device=device, dtype=dt)
+    b_t = (
+        torch.from_numpy(params.bias_i32)
+        .to(device=device, dtype=torch.int64)
+        .view(1, -1, 1)
+    )
+    m_t = (
+        torch.from_numpy(params.mult_i16)
+        .to(device=device, dtype=torch.int64)
+        .view(1, -1, 1)
+    )
+    return _CachedConvTensors(
+        weight_flt=w_t,
+        bias_i64=b_t,
+        mult_i64=m_t,
+        compute_dtype=dt,
+    )
+
+
+def _run_int_conv1d_torch(
+    x_q: Tensor,
+    params: Int8ConvParams,
+    cached: _CachedConvTensors,
+    history: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Bit-exact integer Conv1d + INT32 bias + DSP48 dyadic shift on device."""
+    t_len = int(x_q.shape[2])
     if params.pad_len > 0:
         if history is None:
-            hist_i32 = np.zeros(
+            hist_i32 = torch.zeros(
                 (x_q.shape[0], x_q.shape[1], params.pad_len),
-                dtype=np.int32,
+                dtype=torch.int32,
+                device=x_q.device,
             )
         else:
-            hist_i32 = history.astype(np.int32)
-        padded = np.concatenate((hist_i32, x_q), axis=2)
-        next_hist = np.clip(
+            hist_i32 = history.to(dtype=torch.int32)
+        padded = torch.cat((hist_i32, x_q), dim=2)
+        next_hist = torch.clamp(
             padded[:, :, -params.pad_len :], -128, 127
-        ).astype(np.int8)
+        ).to(torch.int8)
     else:
         padded = x_q
-        next_hist = np.zeros((x_q.shape[0], x_q.shape[1], 0), dtype=np.int8)
+        next_hist = torch.zeros(
+            (x_q.shape[0], x_q.shape[1], 0),
+            dtype=torch.int8,
+            device=x_q.device,
+        )
 
     if t_len == 0:
-        empty = np.zeros(
-            (x_q.shape[0], params.weight_i8.shape[0], 0),
-            dtype=np.int32,
+        empty = torch.zeros(
+            (x_q.shape[0], int(params.weight_i8.shape[0]), 0),
+            dtype=torch.int32,
+            device=x_q.device,
         )
         return empty, next_hist
 
-    # Use PyTorch conv1d on int64/float64-exact integers for fast exact MACs.
-    # Since |x_q|<=127, |w_q|<=127, K*C<=640, max sum <= 1.03e7 << 2^53,
-    # float64 F.conv1d represents every integer MAC product with 0 rounding!
-    x_f64 = torch.from_numpy(padded.astype(np.float64))
-    w_f64 = torch.from_numpy(params.weight_i8.astype(np.float64))
-    b_f64 = torch.from_numpy(params.bias_i32.astype(np.float64))
-    acc_t = F.conv1d(
-        x_f64,
-        w_f64,
-        b_f64,
+    mac_flt = F.conv1d(
+        padded.to(dtype=cached.compute_dtype),
+        cached.weight_flt,
+        bias=None,
         dilation=params.dilation,
         groups=params.groups,
     )
-    acc_i64 = acc_t.numpy().astype(np.int64)
-
-    mult = params.mult_i16.astype(np.int64)[np.newaxis, :, np.newaxis]
-    round_bias = np.int64(1 << (params.shift - 1))
-    req = (acc_i64 * mult + round_bias) >> params.shift
+    acc_i64 = torch.round(mac_flt).to(torch.int64) + cached.bias_i64
+    round_bias = 1 << (params.shift - 1)
+    req = torch.bitwise_right_shift(
+        acc_i64 * cached.mult_i64 + round_bias,
+        params.shift,
+    )
     if params.relu:
-        req = np.maximum(req, 0)
-    clamped = np.clip(req, params.out_min, params.out_max).astype(np.int32)
+        req = torch.clamp_min(req, 0)
+    clamped = torch.clamp(req, params.out_min, params.out_max).to(torch.int32)
     return clamped, next_hist
 
 
@@ -611,6 +667,22 @@ class Int8CausalCwTcn:
         self.stem: Int8ConvParams = stem
         self.blocks: tuple[Int8BlockParams, ...] = tuple(blocks)
         self.head: Int8ConvParams = head
+        self._cache_device: torch.device | None = None
+        self._cached_layers: dict[str, _CachedConvTensors] = {}
+
+    def _ensure_device_cache(self, device: torch.device) -> None:
+        """Populate cached conv tensors on device once without re-uploading."""
+        if self._cache_device == device and self._cached_layers:
+            return
+        cache: dict[str, _CachedConvTensors] = {
+            self.stem.name: _prepare_conv_tensors(self.stem, device),
+            self.head.name: _prepare_conv_tensors(self.head, device),
+        }
+        for blk in self.blocks:
+            for lyr in (blk.u1_dw, blk.u1_pw, blk.u2_dw, blk.u2_pw):
+                cache[lyr.name] = _prepare_conv_tensors(lyr, device)
+        self._cached_layers = cache
+        self._cache_device = device
 
     @staticmethod
     def quantize_input(features: NDArray[np.float32]) -> NDArray[np.int8]:
@@ -642,59 +714,107 @@ class Int8CausalCwTcn:
         self,
         features_q: NDArray[np.int8],
         buffers: list[NDArray[np.int8]] | None = None,
+        device: torch.device | None = None,
+        record_taps: bool = True,
     ) -> tuple[
         NDArray[np.int16],
         list[NDArray[np.int8]],
         dict[str, NDArray[np.int8]],
     ]:
         """Run integer inference returning INT16 logits, buffers, and taps."""
-        state = (
+        dev = torch.device("cpu") if device is None else device
+        self._ensure_device_cache(dev)
+        cache = self._cached_layers
+
+        state_np = (
             self.init_stream_buffers(features_q.shape[0])
             if buffers is None
             else buffers
         )
-        x_bct = np.transpose(features_q.astype(np.int32), (0, 2, 1))
-        next_state: list[NDArray[np.int8]] = []
+        state_t = [torch.from_numpy(b).to(device=dev) for b in state_np]
+        next_state_t: list[Tensor] = []
         taps: dict[str, NDArray[np.int8]] = {}
 
-        x_cur, nb_stem = _run_int_conv1d(x_bct, self.stem, state[0])
-        next_state.append(nb_stem)
-        taps["stem_out_q"] = np.transpose(x_cur.astype(np.int8), (0, 2, 1))
+        with torch.no_grad(), _exact_ieee_fp32_matmul():
+            x_cur = (
+                torch.from_numpy(features_q)
+                .to(device=dev, dtype=torch.int32)
+                .transpose(1, 2)
+                .contiguous()
+            )
+            x_cur, nb_stem = _run_int_conv1d_torch(
+                x_cur, self.stem, cache[self.stem.name], state_t[0]
+            )
+            next_state_t.append(nb_stem)
+            if record_taps:
+                taps["stem_out_q"] = (
+                    x_cur.to(torch.int8).transpose(1, 2).cpu().numpy()
+                )
 
-        for idx, blk in enumerate(self.blocks):
-            b1 = state[1 + 2 * idx]
-            b2 = state[2 + 2 * idx]
-            y1, nb1 = _run_int_conv1d(x_cur, blk.u1_dw, b1)
-            y1, _ = _run_int_conv1d(y1, blk.u1_pw, None)
-            y2, nb2 = _run_int_conv1d(y1, blk.u2_dw, b2)
-            # Align unit2 output directly to blk.out_scale before residual add
-            y2, _ = _run_int_conv1d(y2, blk.u2_pw, None)
-            next_state.extend((nb1, nb2))
+            for idx, blk in enumerate(self.blocks):
+                b1 = state_t[1 + 2 * idx]
+                b2 = state_t[2 + 2 * idx]
+                y1, nb1 = _run_int_conv1d_torch(
+                    x_cur, blk.u1_dw, cache[blk.u1_dw.name], b1
+                )
+                y1, _ = _run_int_conv1d_torch(
+                    y1, blk.u1_pw, cache[blk.u1_pw.name], None
+                )
+                y2, nb2 = _run_int_conv1d_torch(
+                    y1, blk.u2_dw, cache[blk.u2_dw.name], b2
+                )
+                y2, _ = _run_int_conv1d_torch(
+                    y2, blk.u2_pw, cache[blk.u2_pw.name], None
+                )
+                next_state_t.extend((nb1, nb2))
 
-            res_bias = np.int64(1 << (blk.res_shift - 1))
-            res_scaled = (
-                (x_cur.astype(np.int64) * np.int64(blk.res_mult_i16)
-                 + res_bias)
-                >> blk.res_shift
-            ).astype(np.int32)
-            summed = np.clip(np.maximum(y2 + res_scaled, 0), 0, 127)
-            x_cur = summed.astype(np.int32)
-            taps[f"block_{idx}_out_q"] = np.transpose(
-                x_cur.astype(np.int8), (0, 2, 1)
+                res_bias = 1 << (blk.res_shift - 1)
+                res_scaled = torch.bitwise_right_shift(
+                    x_cur.to(torch.int64) * blk.res_mult_i16 + res_bias,
+                    blk.res_shift,
+                ).to(torch.int32)
+                x_cur = torch.clamp(y2 + res_scaled, 0, 127)
+                if record_taps:
+                    taps[f"block_{idx}_out_q"] = (
+                        x_cur.to(torch.int8).transpose(1, 2).cpu().numpy()
+                    )
+
+            logits_bvt, _ = _run_int_conv1d_torch(
+                x_cur, self.head, cache[self.head.name], None
+            )
+            logits_btv = (
+                logits_bvt.to(torch.int16).transpose(1, 2).cpu().numpy()
             )
 
-        logits_bvt, _ = _run_int_conv1d(x_cur, self.head, None)
-        logits_btv = np.transpose(logits_bvt.astype(np.int16), (0, 2, 1))
-        return logits_btv, next_state, taps
+        next_state_np = [b.cpu().numpy() for b in next_state_t]
+        return logits_btv, next_state_np, taps
 
     def forward_float_features(
         self,
         features: NDArray[np.float32],
+        device: torch.device | None = None,
     ) -> NDArray[np.int16]:
         """Quantize (B, T, 16) float features and return (B, T, 56) logits."""
         q_in = self.quantize_input(features)
-        logits_i16, _, _ = self.forward_with_taps(q_in, buffers=None)
+        logits_i16, _, _ = self.forward_with_taps(
+            q_in,
+            buffers=None,
+            device=device,
+            record_taps=False,
+        )
         return logits_i16
+
+    def decode_features(
+        self,
+        features: NDArray[np.float32],
+        device: torch.device | None = None,
+    ) -> str:
+        """Decode (T, 16) causal STFT features via bit-exact INT8 pass."""
+        logits_i16 = self.forward_float_features(
+            features[np.newaxis, :, :],
+            device=device,
+        )[0]
+        return CwTokenizer().decode_ctc_logits(logits_i16.astype(np.float32))
 
     def decode_audio_streaming(
         self,
@@ -718,7 +838,11 @@ class Int8CausalCwTcn:
             if feats.shape[0] == 0:
                 continue
             q_in = self.quantize_input(feats[np.newaxis, :, :])
-            logits_i16, state, _ = self.forward_with_taps(q_in, state)
+            logits_i16, state, _ = self.forward_with_taps(
+                q_in,
+                state,
+                record_taps=False,
+            )
             ctc.push_logits(logits_i16[0].astype(np.float32))
         return ctc.transcript(strip_spaces=True)
 
@@ -848,13 +972,14 @@ def qat_finetune_tcn(
             seed=seed,
         ),
     )
+    eff_workers = 0 if len(ds) < 64 else num_workers
     loader = cast(
         Iterable[CwBatch],
         DataLoader(
             ds,
             batch_size=batch_size,
             shuffle=True,
-            num_workers=num_workers,
+            num_workers=eff_workers,
             collate_fn=collate_cw_batch,
         ),
     )
@@ -1158,9 +1283,10 @@ def evaluate_int8_split(
     manifest_path: str | Path,
     split: SplitName = "test",
     limit: int | None = None,
-    chunk_samples: int = 4000,
+    chunk_samples: int | None = None,
+    device: torch.device | None = None,
 ) -> EvaluationReport:
-    """Evaluate bit-exact INT8 streaming decoder across a manifest split."""
+    """Evaluate bit-exact INT8 decoder across a manifest split."""
     m_path = Path(manifest_path)
     root = m_path.parent
     records = load_manifest(m_path, split=split)
@@ -1169,17 +1295,28 @@ def evaluate_int8_split(
     if not records:
         raise ValueError(f"No records for split={split!r} in {m_path}")
 
+    dev = resolve_device("auto") if device is None else device
+    fe = StreamingCwFrontend()
+    tail_n = int(round(TRAILING_TAIL_SECONDS * fe.config.sample_rate))
+
     hyps: list[str] = []
     for rec in records:
         rate, samples = load_wav_mono(root / rec.audio_path)
         if rate != 8000:
             raise ValueError(f"Expected 8000 Hz audio, got {rate} Hz")
-        hyps.append(
-            int8_model.decode_audio_streaming(
-                samples=samples,
-                chunk_samples=chunk_samples,
+        if chunk_samples is not None:
+            hyps.append(
+                int8_model.decode_audio_streaming(
+                    samples=samples,
+                    chunk_samples=chunk_samples,
+                )
             )
-        )
+        else:
+            padded = np.concatenate(
+                (samples, np.zeros(tail_n, dtype=np.float32))
+            )
+            feats = fe.extract_features(padded, pad_end=True)
+            hyps.append(int8_model.decode_features(feats, device=dev))
     return build_stratified_report(records, hyps)
 
 
@@ -1197,6 +1334,18 @@ class FpgaExportResult:
     cer_delta: float
 
 
+def _load_and_extract_padded_features(
+    audio_file: Path,
+    tail_samples: int,
+) -> NDArray[np.float32]:
+    """Decompress .wav.gz and compute causal (T, 16) STFT features."""
+    rate, audio = load_wav_mono(audio_file)
+    if rate != 8000:
+        raise ValueError(f"Expected 8000 Hz audio, got {rate} Hz")
+    padded = np.concatenate((audio, np.zeros(tail_samples, dtype=np.float32)))
+    return StreamingCwFrontend().extract_features(padded, pad_end=True)
+
+
 def export_fpga_pipeline(
     checkpoint_path: str | Path,
     manifest_path: str | Path,
@@ -1205,6 +1354,7 @@ def export_fpga_pipeline(
     eval_split: SplitName = "test",
     eval_limit: int | None = None,
     device_spec: str = "auto",
+    io_workers: int = 4,
 ) -> FpgaExportResult:
     """Fold BN, run QAT, quantize to INT8, benchmark, and write FPGA files."""
     dev = resolve_device(device_spec)
@@ -1212,12 +1362,17 @@ def export_fpga_pipeline(
     if not isinstance(raw_model, CausalCwTcn):
         raise TypeError("FPGA INT8 export requires a CausalCwTcn checkpoint")
 
+    logger.info(
+        "Folding BatchNorm layers and running %d QAT epochs...",
+        qat_epochs,
+    )
     folded = fold_tcn_batchnorm(raw_model)
     folded = qat_finetune_tcn(
         folded=folded,
         manifest_path=manifest_path,
         device=dev,
         epochs=qat_epochs,
+        num_workers=max(0, min(io_workers, 4)),
     )
     int8_model = build_int8_tcn(folded)
 
@@ -1232,39 +1387,54 @@ def export_fpga_pipeline(
     if not records:
         raise ValueError(f"No records found for split={eval_split!r}")
 
-    # Compare FP32 folded vs bit-exact INT8 W8A8 on identical records.
-    folded.to(dev).eval()
-    tok = CwTokenizer()
-    fe = StreamingCwFrontend()
-    fp32_pairs: list[tuple[str, str]] = []
-    int8_hyps: list[str] = []
-
-    first_audio: NDArray[np.float32] | None = None
-    for rec in records:
-        _, audio = load_wav_mono(m_path.parent / rec.audio_path)
-        if first_audio is None:
-            first_audio = audio
-        tail_n = int(round(TRAILING_TAIL_SECONDS * fe.config.sample_rate))
-        padded = np.concatenate(
-            (audio, np.zeros(tail_n, dtype=np.float32))
-        )
-        feats = fe.extract_features(padded, pad_end=True)
-        with torch.no_grad():
-            x = torch.from_numpy(feats).unsqueeze(0).to(dev)
-            logits_fp = folded(x).squeeze(0).cpu().numpy()
-        fp32_pairs.append((rec.transcript, tok.decode_ctc_logits(logits_fp)))
-        int8_hyps.append(int8_model.decode_audio_streaming(audio))
-
-    fp32_stats = accumulate_error_stats(fp32_pairs)
-    int8_report = build_stratified_report(records, int8_hyps)
-
-    assert first_audio is not None
+    # Write golden vectors immediately so all hardware artifacts exist upfront.
+    _, first_audio = load_wav_mono(m_path.parent / records[0].audio_path)
     golden_npz = export_golden_vectors(
         int8_model=int8_model,
         pcm_samples=first_audio,
         reference_text=records[0].transcript,
         output_dir=out_root,
     )
+    logger.info(
+        "Exported ONNX, RTL weights, and golden vectors to %s",
+        out_root,
+    )
+
+    # Compare FP32 folded vs bit-exact INT8 W8A8 via single-pass eval.
+    folded.to(dev).eval()
+    tok = CwTokenizer()
+    fe_cfg = StreamingCwFrontend().config
+    tail_n = int(round(TRAILING_TAIL_SECONDS * fe_cfg.sample_rate))
+    fp32_pairs: list[tuple[str, str]] = []
+    int8_hyps: list[str] = []
+
+    audio_paths = [m_path.parent / rec.audio_path for rec in records]
+    pool_workers = max(1, io_workers)
+    with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+        feat_iter = pool.map(
+            lambda p: _load_and_extract_padded_features(p, tail_n),
+            audio_paths,
+        )
+        for idx, (rec, feats) in enumerate(
+            zip(records, feat_iter, strict=True),
+            start=1,
+        ):
+            with torch.no_grad():
+                x = torch.from_numpy(feats).unsqueeze(0).to(dev)
+                logits_fp = folded(x).squeeze(0).cpu().numpy()
+            fp32_pairs.append(
+                (rec.transcript, tok.decode_ctc_logits(logits_fp))
+            )
+            int8_hyps.append(int8_model.decode_features(feats, device=dev))
+            if idx % 100 == 0 or idx == len(records):
+                logger.info(
+                    "Parity benchmark: %d / %d QSOs evaluated",
+                    idx,
+                    len(records),
+                )
+
+    fp32_stats = accumulate_error_stats(fp32_pairs)
+    int8_report = build_stratified_report(records, int8_hyps)
 
     parity = {
         "fp32_cer": round(fp32_stats.cer, 5),
