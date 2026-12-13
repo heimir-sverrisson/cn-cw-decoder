@@ -1,0 +1,19 @@
+uv run python evaluate_decoder.py --checkpoint checkpoints/best_model.pt --manifest dataset/manifest.jsonl
+=== CW Streaming Evaluation Report ===
+Overall (1000 QSOs): CER=0.0316  WER=0.0606
+-- By WPM --
+  5_12_wpm        n=65   CER=0.1005  WER=0.2491
+  12_25_wpm       n=792  CER=0.0246  WER=0.0435
+  25_35_wpm       n=143  CER=0.0400  WER=0.0716
+-- By SNR --
+  -10_0_db        n=118  CER=0.2310  WER=0.3808
+  0_10_db         n=113  CER=0.0079  WER=0.0273
+  10_15_db        n=58   CER=0.0017  WER=0.0069
+  15_25_db        n=711  CER=0.0054  WER=0.0182
+-- By Dah Ratio --
+  light_<2.75     n=82   CER=0.0402  WER=0.0772
+  std_2.75_3.25   n=825  CER=0.0332  WER=0.0624
+  heavy_>3.25     n=93   CER=0.0103  WER=0.0300
+-- By Fading --
+  steady_0db      n=167  CER=0.0084  WER=0.0300
+  faded_5_10db    n=833  CER=0.0360  WER=0.0663

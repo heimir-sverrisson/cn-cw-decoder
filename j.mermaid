@@ -1,0 +1,8 @@
+flowchart LR
+    A["8 kHz Mono PCM<br/>(16-bit int16)"] --> B["128-Sample Hann +<br/>256-pt Radix-2 RFFT<br/>(hop = 64, 125 fps)"]
+    B --> C["16-Bin CW Slice<br/>(531.25–1000.0 Hz) +<br/>Causal Log-EMA AGC"]
+    C --> D["Causal Stem Conv1d<br/>(16 -> 128, k=3, d=1)"]
+    D --> E["8x Residual Dilated<br/>Causal SepConv1d Blocks<br/>(C=128, k=5, d=1..128)"]
+    E --> F["1x1 Conv1d Head<br/>(128 -> 56 Logits)"]
+    F --> G["Argmax + 1-Reg<br/>CTC Collapse<br/>-> ASCII Text"]
+
