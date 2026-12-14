@@ -1,47 +1,54 @@
-// Ctrl-D-safe ASCII command parser for JTAG-UART bring-up and CW TCN streaming.
+// Ctrl-D-safe ASCII command parser for JTAG-UART bring-up, STFT streaming,
+// and high-throughput Base64 16-bit PCM audio streaming into cw_stft_agc.
 // Commands:
-//   "P\n"                -> replies "OK DE10 CW\n"
-//   "R\n"                -> pulses soft_rst, replies "OK RST\n"
-//   "M <text>\n"         -> pushes <text> to marquee, replies "> <text>\n"
-//   "F <32 hex chars>\n" -> feeds 16x int8 STFT frame into cw_tcn_core and,
-//                           upon tcn_frame_done, replies either:
-//                             "F_OK <PK>\n"          (no new CTC character)
-//                             "F_OK <PK> <HH> <C>\n" (decoded character <C>)
-//   "A <4 hex chars>\n"  -> emits 1x int16 PCM sample
+//   "P\n"                  -> replies "OK DE10 CW\n" (acts as sync barrier)
+//   "R\n"                  -> pulses soft_rst, replies "OK RST\n"
+//   "M <text>\n"           -> pushes <text> to marquee, replies "> <text>\n"
+//   "F <32 hex chars>\n"   -> feeds 16x int8 STFT frame, replies "F_OK ..."
+//   "S <32 hex chars>\n"   -> silent STFT frame (no F_OK ack; emits "D ..."
+//                             only when a CW character is decoded)
+//   "A <4 hex chars>\n"    -> feeds 1x signed 16-bit PCM sample
+//   "W <8*N Base64>\n"     -> feeds 3*N (up to 24) signed 16-bit little-endian
+//                             PCM samples per line with zero ack overhead
 module cmd_parser (
-    input  logic        clk,
-    input  logic        rst_n,
+    input  logic               clk,
+    input  logic               rst_n,
 
-    // Incoming JTAG-UART RX byte stream (with backpressure while TCN busy)
-    input  logic [7:0]  rx_data,
-    input  logic        rx_valid,
-    output logic        rx_ready,
+    // Incoming JTAG-UART RX byte stream (with pipeline barrier backpressure)
+    input  logic [7:0]         rx_data,
+    input  logic               rx_valid,
+    output logic               rx_ready,
 
     // Outgoing JTAG-UART TX byte stream
-    output logic [7:0]  tx_data,
-    output logic        tx_valid,
-    input  logic        tx_ready,
+    output logic [7:0]         tx_data,
+    output logic               tx_valid,
+    input  logic               tx_ready,
 
-    // Downstream character & frame completion stream from cw_tcn_core
-    input  logic        tcn_frame_done,
-    input  logic [7:0]  dec_char_in,
-    input  logic        dec_char_valid,
+    // Downstream status & decoded character stream from cw_stft_agc / cw_tcn_core
+    input  logic               dsp_busy,
+    input  logic               tcn_busy,
+    input  logic               tcn_frame_done,
+    input  logic [7:0]         dec_char_in,
+    input  logic               dec_char_valid,
 
-    // Control & streaming outputs
-    output logic        soft_rst,
-    output logic [7:0]  marquee_char,
-    output logic        marquee_valid,
-    output logic [63:0] stft_vec_lo,
-    output logic [63:0] stft_vec_hi,
-    output logic        stft_valid,
-    output logic [6:0]  stft_peak_level,
-    output logic [15:0] pcm_sample,
-    output logic        pcm_valid
+    // Control & host STFT streaming outputs
+    output logic               soft_rst,
+    output logic [7:0]         marquee_char,
+    output logic               marquee_valid,
+    output logic [63:0]        stft_vec_lo,
+    output logic [63:0]        stft_vec_hi,
+    output logic               stft_valid,
+    output logic [6:0]         stft_peak_level,
+
+    // Signed 16-bit 8 kHz PCM output stream to cw_stft_agc
+    output logic signed [15:0] pcm_sample,
+    output logic               pcm_valid,
+    input  logic               pcm_ready
 );
-    logic [7:0] line_buf [0:63];
-    logic [5:0] line_len;
+    logic [7:0] line_buf [0:79];
+    logic [6:0] line_len;
 
-    // Reply message ROM buffer (up to 64 bytes per response)
+    // Reply message buffer (up to 64 bytes per response)
     logic [7:0] resp_buf [0:63];
     logic [6:0] resp_len;
     logic [6:0] resp_idx;
@@ -51,13 +58,32 @@ module cmd_parser (
     logic       pending_f_ack;
     logic [6:0] pending_f_peak;
 
-    // Fallback single-char queue for autonomous PCM/ADC mode (Phases F4/F5)
+    // Single-char queue for autonomous/silent STFT & PCM streaming modes
     logic [7:0] pending_dec_char;
     logic       has_pending_dec;
 
-    // Pause draining JTAG-UART RX FIFO while TCN is processing a frame or TX
-    // response buffer is still draining so pipelined host bursts never collide.
-    assign rx_ready = !pending_f_ack && !sending_resp;
+    // Marquee pushing state for "M <text>" command
+    logic       pushing_m;
+    logic [6:0] m_idx;
+    logic [6:0] m_end;
+
+    // PCM pushing state for "A <4hex>" and "W <8*N Base64>" commands
+    logic               pushing_a;
+    logic signed [15:0] a_pcm_reg;
+    logic               pushing_w;
+    logic [6:0]         w_grp_off;
+    logic [6:0]         w_end_off;
+    logic [1:0]         w_sub3;
+
+    // Hold JTAG-UART RX drain while PCM/DSP/TCN/TX are active so pipelined
+    // commands and trailing "P\n" sync barriers execute strictly in order.
+    assign rx_ready = !pending_f_ack
+                   && !sending_resp
+                   && !has_pending_dec
+                   && !pushing_a
+                   && !pushing_w
+                   && !dsp_busy
+                   && !tcn_busy;
 
     function automatic logic [3:0] hex_nibble(input logic [7:0] ch);
         if (ch >= "0" && ch <= "9")
@@ -77,17 +103,31 @@ module cmd_parser (
             nibble_to_hex = 8'("A" + {4'd0, nib} - 8'd10);
     endfunction
 
-    // Marquee pushing state for "M <text>" command
-    logic       pushing_m;
-    logic [5:0] m_idx;
-    logic [5:0] m_end;
+    function automatic logic [5:0] b64_sextet(input logic [7:0] ch);
+        if (ch >= "A" && ch <= "Z")
+            b64_sextet = 6'(ch - "A");
+        else if (ch >= "a" && ch <= "z")
+            b64_sextet = 6'(ch - "a" + 8'd26);
+        else if (ch >= "0" && ch <= "9")
+            b64_sextet = 6'(ch - "0" + 8'd52);
+        else if (ch == "+")
+            b64_sextet = 6'd62;
+        else if (ch == "/")
+            b64_sextet = 6'd63;
+        else
+            b64_sextet = 6'd0;
+    endfunction
 
     integer i;
-    logic [7:0]  comb_stft_bytes [0:15];
-    logic [63:0] comb_stft_lo;
-    logic [63:0] comb_stft_hi;
-    logic [6:0]  comb_max_bin;
-    logic [15:0] comb_pcm;
+    logic [7:0]         comb_stft_bytes [0:15];
+    logic [63:0]        comb_stft_lo;
+    logic [63:0]        comb_stft_hi;
+    logic [6:0]         comb_max_bin;
+    logic signed [15:0] comb_a_pcm;
+
+    // Decode active 8-char Base64 block -> 3x signed 16-bit little-endian PCM
+    logic [47:0]        comb_b64_u48;
+    logic signed [15:0] comb_w_pcm;
 
     always_comb begin
         comb_max_bin = 7'd0;
@@ -113,17 +153,41 @@ module cmd_parser (
             comb_stft_bytes[11], comb_stft_bytes[10],
             comb_stft_bytes[9],  comb_stft_bytes[8]
         };
-        comb_pcm = {
+        comb_a_pcm = $signed({
             hex_nibble(line_buf[2]),
             hex_nibble(line_buf[3]),
             hex_nibble(line_buf[4]),
             hex_nibble(line_buf[5])
-        };
+        });
+
+        if (w_grp_off <= 7'd72) begin
+            comb_b64_u48 = {
+                b64_sextet(line_buf[w_grp_off + 7'd0]),
+                b64_sextet(line_buf[w_grp_off + 7'd1]),
+                b64_sextet(line_buf[w_grp_off + 7'd2]),
+                b64_sextet(line_buf[w_grp_off + 7'd3]),
+                b64_sextet(line_buf[w_grp_off + 7'd4]),
+                b64_sextet(line_buf[w_grp_off + 7'd5]),
+                b64_sextet(line_buf[w_grp_off + 7'd6]),
+                b64_sextet(line_buf[w_grp_off + 7'd7])
+            };
+        end else begin
+            comb_b64_u48 = 48'd0;
+        end
+
+        case (w_sub3)
+            2'd0:    comb_w_pcm = $signed({comb_b64_u48[39:32], comb_b64_u48[47:40]});
+            2'd1:    comb_w_pcm = $signed({comb_b64_u48[23:16], comb_b64_u48[31:24]});
+            default: comb_w_pcm = $signed({comb_b64_u48[7:0],   comb_b64_u48[15:8]});
+        endcase
+
+        pcm_valid  = pushing_a || pushing_w;
+        pcm_sample = pushing_a ? a_pcm_reg : comb_w_pcm;
     end
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            line_len         <= 6'd0;
+            line_len         <= 7'd0;
             resp_len         <= 7'd0;
             resp_idx         <= 7'd0;
             sending_resp     <= 1'b0;
@@ -138,11 +202,15 @@ module cmd_parser (
             stft_vec_hi      <= 64'd0;
             stft_valid       <= 1'b0;
             stft_peak_level  <= 7'd0;
-            pcm_sample       <= 16'd0;
-            pcm_valid        <= 1'b0;
             pushing_m        <= 1'b0;
-            m_idx            <= 6'd0;
-            m_end            <= 6'd0;
+            m_idx            <= 7'd0;
+            m_end            <= 7'd0;
+            pushing_a        <= 1'b0;
+            a_pcm_reg        <= 16'sd0;
+            pushing_w        <= 1'b0;
+            w_grp_off        <= 7'd2;
+            w_end_off        <= 7'd2;
+            w_sub3           <= 2'd0;
             pending_dec_char <= 8'd0;
             has_pending_dec  <= 1'b0;
         end else begin
@@ -150,7 +218,22 @@ module cmd_parser (
             soft_rst      <= 1'b0;
             marquee_valid <= 1'b0;
             stft_valid    <= 1'b0;
-            pcm_valid     <= 1'b0;
+
+            // Advance PCM valid/ready stream into cw_stft_agc
+            if (pushing_a && pcm_ready) begin
+                pushing_a <= 1'b0;
+            end else if (pushing_w && pcm_ready) begin
+                if (w_sub3 == 2'd2) begin
+                    if (w_grp_off + 7'd16 <= w_end_off) begin
+                        w_grp_off <= w_grp_off + 7'd8;
+                        w_sub3    <= 2'd0;
+                    end else begin
+                        pushing_w <= 1'b0;
+                    end
+                end else begin
+                    w_sub3 <= w_sub3 + 2'd1;
+                end
+            end
 
             // Scroll newly decoded CW characters onto 7-seg marquee
             if (dec_char_valid) begin
@@ -160,13 +243,13 @@ module cmd_parser (
                 if (m_idx < m_end) begin
                     marquee_char  <= line_buf[m_idx];
                     marquee_valid <= 1'b1;
-                    m_idx         <= m_idx + 6'd1;
+                    m_idx         <= m_idx + 7'd1;
                 end else begin
                     pushing_m <= 1'b0;
                 end
             end
 
-            // Complete pending "F <32hex>" request when cw_tcn_core finishes
+            // Complete pending "F <32hex>" or queue "D <HH> <C>\n"
             if (tcn_frame_done) begin
                 if (pending_f_ack) begin
                     pending_f_ack <= 1'b0;
@@ -227,7 +310,7 @@ module cmd_parser (
             // Accumulate RX characters until CR or LF
             if (rx_valid) begin
                 if (rx_data == 8'h0A || rx_data == 8'h0D) begin
-                    if (line_len > 6'd0) begin
+                    if (line_len > 7'd0) begin
                         case (line_buf[0])
                             "P", "p": begin
                                 resp_buf[0]  <= "O";
@@ -250,6 +333,8 @@ module cmd_parser (
                                 soft_rst        <= 1'b1;
                                 pending_f_ack   <= 1'b0;
                                 has_pending_dec <= 1'b0;
+                                pushing_a       <= 1'b0;
+                                pushing_w       <= 1'b0;
                                 stft_peak_level <= 7'd0;
                                 resp_buf[0]     <= "O";
                                 resp_buf[1]     <= "K";
@@ -266,17 +351,22 @@ module cmd_parser (
                             "M", "m": begin
                                 resp_buf[0] <= ">";
                                 resp_buf[1] <= " ";
-                                if (line_len > 6'd2) begin
+                                if (line_len > 7'd2) begin
                                     for (i = 0; i < 60; i = i + 1) begin
                                         if (i + 2 < int'(line_len)) begin
                                             resp_buf[i + 2] <= line_buf[i + 2];
                                         end
                                     end
-                                    resp_buf[line_len] <= 8'h0A;
-                                    resp_len           <= {1'b0, line_len} + 7'd1;
-                                    m_idx              <= 6'd2;
-                                    m_end              <= line_len;
-                                    pushing_m          <= 1'b1;
+                                    if (line_len <= 7'd62) begin
+                                        resp_buf[line_len[5:0]] <= 8'h0A;
+                                        resp_len                <= line_len + 7'd1;
+                                    end else begin
+                                        resp_buf[6'd62] <= 8'h0A;
+                                        resp_len        <= 7'd63;
+                                    end
+                                    m_idx     <= 7'd2;
+                                    m_end     <= line_len;
+                                    pushing_m <= 1'b1;
                                 end else begin
                                     resp_buf[2] <= 8'h0A;
                                     resp_len    <= 7'd3;
@@ -286,8 +376,7 @@ module cmd_parser (
                             end
 
                             "F", "f": begin
-                                // "F <32 hex>" -> offset 2..33
-                                if (line_len >= 6'd34) begin
+                                if (line_len >= 7'd34) begin
                                     stft_vec_lo     <= comb_stft_lo;
                                     stft_vec_hi     <= comb_stft_hi;
                                     stft_valid      <= 1'b1;
@@ -297,10 +386,30 @@ module cmd_parser (
                                 end
                             end
 
+                            "S", "s": begin
+                                // Quiet STFT frame (no F_OK reply)
+                                if (line_len >= 7'd34) begin
+                                    stft_vec_lo     <= comb_stft_lo;
+                                    stft_vec_hi     <= comb_stft_hi;
+                                    stft_valid      <= 1'b1;
+                                    stft_peak_level <= comb_max_bin;
+                                end
+                            end
+
                             "A", "a": begin
-                                if (line_len >= 6'd6) begin
-                                    pcm_sample <= comb_pcm;
-                                    pcm_valid  <= 1'b1;
+                                if (line_len >= 7'd6) begin
+                                    a_pcm_reg <= comb_a_pcm;
+                                    pushing_a <= 1'b1;
+                                end
+                            end
+
+                            "W", "w": begin
+                                // "W <8*N Base64>" -> >= 10 bytes ("W " + 8)
+                                if (line_len >= 7'd10) begin
+                                    w_grp_off <= 7'd2;
+                                    w_end_off <= line_len;
+                                    w_sub3    <= 2'd0;
+                                    pushing_w <= 1'b1;
                                 end
                             end
 
@@ -314,11 +423,11 @@ module cmd_parser (
                                 sending_resp <= 1'b1;
                             end
                         endcase
-                        line_len <= 6'd0;
+                        line_len <= 7'd0;
                     end
-                end else if (line_len < 6'd62) begin
+                end else if (line_len < 7'd78) begin
                     line_buf[line_len] <= rx_data;
-                    line_len           <= line_len + 6'd1;
+                    line_len           <= line_len + 7'd1;
                 end
             end
         end

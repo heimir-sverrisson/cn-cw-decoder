@@ -14,6 +14,9 @@ set_global_assignment -name QIP_FILE ip/jtag_uart/synthesis/jtag_uart.qip
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/jtag_uart_link.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/hex_marquee.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/cmd_parser.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/rfft256_hann.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/log_ema_agc.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cw_stft_agc.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/tcn_roms.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/tcn_fifo_arena.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/tcn_mac8_engine.sv

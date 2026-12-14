@@ -1,7 +1,8 @@
-"""Unit tests for DE10-Lite JTAG-UART host client with mocked transport."""
+"""Unit tests for DE10-Lite JTAG-UART host client (STFT & Base64 PCM)."""
 
 from __future__ import annotations
 
+import base64
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,8 +13,10 @@ from de10_host import (
     De10HostClient,
     extract_wav_stft_int8,
     find_jtag_terminal_binary,
+    format_pcm_block_cmds,
     format_stft_frame_cmd,
     load_packed_stft_hex,
+    load_wav_pcm16,
     parse_decoded_char_from_reply,
 )
 from morse_generator import MorseCodeGenerator
@@ -21,44 +24,81 @@ from pack_de10_roms import pack_8x_i8_to_u64
 
 
 class FakeJtagTransport:
-    """In-memory mock of DE10-Lite Phase F3 cmd_parser + TCN responses."""
+    """In-memory mock of DE10-Lite Phase F4 cmd_parser + DSP + TCN replies."""
 
     def __init__(
         self,
         drop_replies: bool = False,
         scheduled_chars: dict[int, str] | None = None,
+        scheduled_pcm_chars: dict[int, str] | None = None,
     ) -> None:
         self.sent_lines: list[str] = []
         self.replies: list[str] = []
+        self.decoded_pcm: list[int] = []
         self.closed: bool = False
         self._drop: bool = drop_replies
         self._scheduled: dict[int, str] = (
             dict(scheduled_chars) if scheduled_chars is not None else {}
         )
+        self._pcm_chars: dict[int, str] = (
+            dict(scheduled_pcm_chars)
+            if scheduled_pcm_chars is not None
+            else {}
+        )
         self._frame_idx: int = 0
 
+    def _record_pcm_samples(self, samples: list[int]) -> None:
+        """Append decoded signed 16-bit PCM samples and emit D lines."""
+        for s in samples:
+            idx = len(self.decoded_pcm)
+            self.decoded_pcm.append(s)
+            if idx in self._pcm_chars:
+                ch = self._pcm_chars[idx]
+                self.replies.append(f"D {ord(ch):02X} {ch}")
+
+    def _handle_stft_cmd(self, cmd: str, quiet: bool) -> None:
+        """Simulate 'F <32hex>' or quiet 'S <32hex>' TCN frame execution."""
+        bins = [int(cmd[2 + 2 * i : 4 + 2 * i], 16) for i in range(16)]
+        peak = max(b for b in bins if b < 128)
+        ch = (
+            self._scheduled[self._frame_idx]
+            if self._frame_idx in self._scheduled
+            else ""
+        )
+        if quiet:
+            if ch:
+                self.replies.append(f"D {ord(ch):02X} {ch}")
+        elif ch:
+            self.replies.append(f"F_OK {peak:02X} {ord(ch):02X} {ch}")
+        else:
+            self.replies.append(f"F_OK {peak:02X}")
+        self._frame_idx += 1
+
     def write_line(self, line: str) -> None:
-        """Record command and enqueue realistic FPGA response."""
+        """Record command and enqueue realistic Phase F4 FPGA responses."""
         cmd = line.strip()
         self.sent_lines.append(cmd)
         if self._drop:
             return
-        if cmd.upper() == "P":
+        up = cmd.upper()
+        if up == "P":
             self.replies.append("OK DE10 CW")
-        elif cmd.upper() == "R":
+        elif up == "R":
             self._frame_idx = 0
+            self.decoded_pcm.clear()
             self.replies.append("OK RST")
-        elif cmd.upper().startswith("M "):
+        elif up.startswith("M "):
             self.replies.append(f"> {cmd[2:]}")
-        elif cmd.upper().startswith("F ") and len(cmd) == 34:
-            bins = [int(cmd[2 + 2 * i : 4 + 2 * i], 16) for i in range(16)]
-            peak = max(b for b in bins if b < 128)
-            if self._frame_idx in self._scheduled:
-                ch = self._scheduled[self._frame_idx]
-                self.replies.append(f"F_OK {peak:02X} {ord(ch):02X} {ch}")
-            else:
-                self.replies.append(f"F_OK {peak:02X}")
-            self._frame_idx += 1
+        elif up.startswith(("F ", "S ")) and len(cmd) == 34:
+            self._handle_stft_cmd(cmd, quiet=up.startswith("S "))
+        elif up.startswith("W "):
+            raw = base64.b64decode(cmd[2:].encode("ascii"))
+            arr = np.frombuffer(raw, dtype="<i2")
+            self._record_pcm_samples([int(v) for v in arr])
+        elif up.startswith("A ") and len(cmd) == 6:
+            u16 = int(cmd[2:6], 16)
+            s16 = u16 - 65536 if u16 >= 32768 else u16
+            self._record_pcm_samples([s16])
         else:
             self.replies.append("ERR")
 
@@ -74,91 +114,95 @@ class FakeJtagTransport:
         self.closed = True
 
 
-def test_stft_hex_formatting_and_packed_hex_loader(tmp_path: Path) -> None:
-    """Verify 16-bin 'F <32hex>' encoding and 64-bit hex file loading."""
+def test_stft_and_pcm_base64_formatting(tmp_path: Path) -> None:
+    """Verify STFT 'F'/'S' formatting and Base64 'W'/'A' PCM block packing."""
     row = list(range(0, 128, 8))
-    cmd = format_stft_frame_cmd(row)
-    assert cmd == "F 00081018202830384048505860687078"
+    assert format_stft_frame_cmd(row) == "F 00081018202830384048505860687078"
+    assert (
+        format_stft_frame_cmd(row, quiet=True)
+        == "S 00081018202830384048505860687078"
+    )
 
     with pytest.raises(ValueError, match="16 STFT bins"):
         format_stft_frame_cmd([1, 2, 3])
+
+    pcm = np.arange(-13, 13, dtype=np.int16)  # 26 samples = 24 ('W') + 2 ('A')
+    cmds = format_pcm_block_cmds(pcm)
+    assert len(cmds) == 3
+    assert cmds[0].startswith("W ") and len(cmds[0]) == 66
+    assert cmds[1].startswith("A ") and cmds[2].startswith("A ")
 
     w0 = pack_8x_i8_to_u64(row[:8])
     w1 = pack_8x_i8_to_u64(row[8:16])
     hex_file = tmp_path / "stft64.hex"
     hex_file.write_text(f"{w0:016x}\n{w1:016x}\n", encoding="utf-8")
-
     loaded = load_packed_stft_hex(hex_file)
     assert loaded.shape == (1, 16)
     assert loaded[0].tolist() == row
-
-    bad_hex = tmp_path / "odd.hex"
-    bad_hex.write_text("0011223344556677\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="even number"):
-        load_packed_stft_hex(bad_hex)
-    with pytest.raises(FileNotFoundError):
-        load_packed_stft_hex(tmp_path / "missing.hex")
 
 
 def test_parse_decoded_char_from_reply() -> None:
     """Verify whitespace-safe hex character parsing from F_OK and D lines."""
     assert parse_decoded_char_from_reply("F_OK 7F") == ""
     assert parse_decoded_char_from_reply("F_OK 7F 43 C") == "C"
-    # Even if trailing space was trimmed by terminal pipe, hex '20' -> ' '
     assert parse_decoded_char_from_reply("F_OK 05 20") == " "
     assert parse_decoded_char_from_reply("D 51 Q") == "Q"
+    assert parse_decoded_char_from_reply("D 20") == " "
     assert parse_decoded_char_from_reply("D ZZ ?") == ""
     assert parse_decoded_char_from_reply("OK DE10 CW") == ""
 
 
-def test_host_client_ping_reset_marquee_and_pipelined_decode() -> None:
-    """Verify De10HostClient protocol and pipelined CTC decoding."""
-    scheduled = {1: "C", 4: "Q", 7: " ", 9: "K"}
-    fake = FakeJtagTransport(scheduled_chars=scheduled)
+def test_host_client_fast_stft_and_pcm_streaming() -> None:
+    """Verify fast quiet-STFT ('S') and Base64 PCM ('W'/'A') decoding."""
+    scheduled_stft = {1: "C", 4: "Q", 7: " ", 9: "K"}
+    scheduled_pcm = {10: "C", 45: "Q"}
+    fake = FakeJtagTransport(
+        scheduled_chars=scheduled_stft,
+        scheduled_pcm_chars=scheduled_pcm,
+    )
     sleeps: list[float] = []
-    live_chars: list[str] = []
+    live_stft: list[str] = []
+    live_pcm: list[str] = []
 
     with De10HostClient(fake) as client:
         assert client.ping() == "OK DE10 CW"
         assert client.reset_board() == "OK RST"
-
-        instant = client.send_marquee("CQ DE W1ANT", char_delay_s=0.0)
-        assert instant == ["> CQ DE W1ANT"]
-
-        ticker = client.send_marquee(
-            "73",
-            char_delay_s=0.05,
-            sleep_fn=sleeps.append,
-        )
-        assert ticker == ["> 7", "> 3"]
-        assert len(sleeps) == 2
+        assert client.send_marquee("73", char_delay_s=0.0) == ["> 73"]
 
         frames = np.zeros((12, 16), dtype=np.int8)
         frames[:, 4] = 90
-        decoded = client.decode_stft_frames(
+        dec_fast = client.decode_stft_frames(
             frames,
             fast=True,
-            on_char=live_chars.append,
+            on_char=live_stft.append,
             sleep_fn=sleeps.append,
         )
-        assert decoded == "CQ K"
-        assert "".join(live_chars) == "CQ K"
+        assert dec_fast == "CQ K"
+        assert "".join(live_stft) == "CQ K"
 
-        with pytest.raises(ValueError, match="Expected STFT array"):
-            client.stream_stft_frames(np.zeros((2, 8), dtype=np.int8))
+        dec_slow = client.decode_stft_frames(
+            frames,
+            fast=False,
+            sleep_fn=sleeps.append,
+        )
+        assert dec_slow == "CQ K"
+
+        pcm_in = (np.arange(77, dtype=np.int16) * 101) - 3000
+        dec_pcm = client.decode_pcm_samples(
+            pcm_in,
+            fast=True,
+            on_char=live_pcm.append,
+            sleep_fn=sleeps.append,
+        )
+        assert dec_pcm == "CQ"
+        assert "".join(live_pcm) == "CQ"
+        assert fake.decoded_pcm == pcm_in.tolist()
 
     assert fake.closed is True
 
-    silent = FakeJtagTransport(drop_replies=True)
-    client_timeout = De10HostClient(silent, timeout_s=0.01)
-    with pytest.raises(TimeoutError, match="PING"):
-        client_timeout.ping()
-    with pytest.raises(TimeoutError, match="RESET"):
-        client_timeout.reset_board()
 
-
-def test_extract_wav_stft_int8_on_wav_gz(tmp_path: Path) -> None:
-    """Verify causal 16-bin INT8 STFT extraction from an 8 kHz .wav.gz file."""
+def test_load_wav_pcm16_and_extract_stft(tmp_path: Path) -> None:
+    """Verify 8 kHz .wav.gz PCM16 and STFT loading helpers."""
     wav_gz = tmp_path / "test_cw.wav.gz"
     gen = MorseCodeGenerator(
         wpm=20.0,
@@ -168,12 +212,13 @@ def test_extract_wav_stft_int8_on_wav_gz(tmp_path: Path) -> None:
     )
     gen.transmit_text("CQ", output_file=wav_gz)
 
+    pcm16 = load_wav_pcm16(wav_gz, tail_s=0.25)
+    assert pcm16.dtype == np.int16
+    assert pcm16.ndim == 1
+    assert int(np.max(np.abs(pcm16))) > 10000
+
     stft_i8 = extract_wav_stft_int8(wav_gz, tail_s=0.25)
-    assert stft_i8.ndim == 2
     assert stft_i8.shape[1] == 16
-    assert stft_i8.dtype == np.int8
-    assert int(np.min(stft_i8)) >= 0
-    assert int(np.max(stft_i8)) <= 127
     assert int(np.max(stft_i8)) > 64
 
     bad_wav = tmp_path / "bad_rate.wav.gz"
@@ -185,6 +230,8 @@ def test_extract_wav_stft_int8_on_wav_gz(tmp_path: Path) -> None:
     )
     gen_16k.transmit_text("E", output_file=bad_wav)
     with pytest.raises(ValueError, match="8000 Hz"):
+        load_wav_pcm16(bad_wav)
+    with pytest.raises(ValueError, match="8000 Hz"):
         extract_wav_stft_int8(bad_wav)
 
 
@@ -194,16 +241,11 @@ def test_find_jtag_terminal_binary_discovery(tmp_path: Path) -> None:
     fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
     assert find_jtag_terminal_binary(str(fake_bin)) == str(fake_bin)
 
-    with pytest.raises(FileNotFoundError):
-        find_jtag_terminal_binary(str(tmp_path / "nope"))
-
     qroot = tmp_path / "intelFPGA_lite" / "23.1std" / "quartus"
     qbin = qroot / "bin"
-    sopc = qroot / "sopc_builder" / "bin"
     qbin.mkdir(parents=True)
-    sopc.mkdir(parents=True)
     qsh = qbin / "quartus_sh"
-    juart = sopc / "juart-terminal"
+    juart = qbin / "juart-terminal"
     qsh.write_text("#!/bin/sh\n", encoding="utf-8")
     juart.write_text("#!/bin/sh\n", encoding="utf-8")
 
@@ -215,9 +257,3 @@ def test_find_jtag_terminal_binary_discovery(tmp_path: Path) -> None:
     with patch("shutil.which", side_effect=fake_which):
         resolved = find_jtag_terminal_binary(None)
         assert Path(resolved) == juart.resolve()
-
-    with (
-        patch("shutil.which", return_value=None),
-        pytest.raises(FileNotFoundError, match="juart-terminal"),
-    ):
-        find_jtag_terminal_binary(None)

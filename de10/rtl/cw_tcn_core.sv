@@ -1,10 +1,6 @@
 // Table-driven 8-Lane INT8 Causal Dilated TCN + Greedy CTC Hardware Core.
-// Executes the 30 128-bit micro-instructions in layer_desc.hex across:
-//   - Unified 68.5 KB M9K Weight ROM (bank0 + bank1)
-//   - Unified Bias (INT32) + Dyadic Multiplier (INT16) M9K ROMs
-//   - Unified 1024 x 64B Circular Causal Delay-Line M9K Arena
-//   - Ping-Pong 64-byte Activation Buffers (vbuf[0..2])
-//   - 56-Class INT16 Streaming Argmax & 1-Register CTC Collapse
+// Fully pipelined M9K-address, M9K-output, and 18x18 DSP-input registers for
+// clean 50 MHz timing closure across all MAX 10 temperature corners.
 module cw_tcn_core #(
     parameter BANK0_HEX = "rom/weights_bank0_64b.hex",
     parameter BANK1_HEX = "rom/weights_bank1_64b.hex",
@@ -33,23 +29,29 @@ module cw_tcn_core #(
     output logic [5:0]         head_logit_ch,
     output logic signed [15:0] head_logit_val
 );
-    typedef enum logic [3:0] {
-        S_IDLE          = 4'd0,
-        S_DESC_WAIT     = 4'd1,
-        S_DESC_LATCH    = 4'd2,
-        S_DW_BIAS_WAIT  = 4'd3,
-        S_DW_BIAS_LATCH = 4'd4,
-        S_DW_MAC_WAIT   = 4'd5,
-        S_DW_MAC_ACC    = 4'd6,
-        S_DW_REQ_MUL    = 4'd7,
-        S_DW_REQ_SHIFT  = 4'd8,
-        S_DN_BIAS_WAIT  = 4'd9,
-        S_DN_BIAS_LATCH = 4'd10,
-        S_DN_MAC_WAIT   = 4'd11,
-        S_DN_MAC_ACC    = 4'd12,
-        S_DN_REQ_MUL    = 4'd13,
-        S_DN_REQ_SHIFT  = 4'd14,
-        S_LAYER_WB      = 4'd15
+    typedef enum logic [4:0] {
+        S_IDLE          = 5'd0,
+        S_DESC_WAIT     = 5'd1,
+        S_DESC_LATCH    = 5'd2,
+        S_DW_BIAS_WAIT  = 5'd3,
+        S_DW_BIAS_LATCH = 5'd4,
+        S_DW_TAP_PREP   = 5'd5,
+        S_DW_MAC_WAIT   = 5'd6,
+        S_DW_MAC_PIPE   = 5'd7,
+        S_DW_MAC_ACC    = 5'd8,
+        S_DW_REQ_LOAD   = 5'd9,
+        S_DW_REQ_MUL    = 5'd10,
+        S_DW_REQ_SHIFT  = 5'd11,
+        S_DN_BIAS_WAIT  = 5'd12,
+        S_DN_BIAS_LATCH = 5'd13,
+        S_DN_TAP_PREP   = 5'd14,
+        S_DN_MAC_WAIT   = 5'd15,
+        S_DN_MAC_PIPE   = 5'd16,
+        S_DN_MAC_ACC    = 5'd17,
+        S_DN_REQ_LOAD   = 5'd18,
+        S_DN_REQ_MUL    = 5'd19,
+        S_DN_REQ_SHIFT  = 5'd20,
+        S_LAYER_WB      = 5'd21
     } state_t;
 
     state_t state;
@@ -82,9 +84,19 @@ module cw_tcn_core #(
     logic signed [31:0] dn_acc;
     logic signed [15:0] dn_mult;
 
-    // Latched current-frame tap bypass aligned with 1-cycle M9K arena read
+    // Registered causal tap slot/flags & registered M9K output pipeline words
+    logic [9:0]  tap_slot_q;
+    logic        tap_zero_q;
+    logic        tap_is_cur_q;
     logic        use_cur_q;
     logic [63:0] cur_word_q;
+    logic [63:0] mac_w_q;
+    logic [63:0] mac_x_q;
+
+    // Registered inputs feeding the 32x16 DSP requantizer
+    logic signed [31:0] req_acc_q;
+    logic signed [15:0] req_mult_q;
+    logic signed [7:0]  req_res_q;
 
     // Unpack active 128-bit LayerDescriptor fields
     wire        d_is_depthwise = desc_reg[126];
@@ -139,34 +151,38 @@ module cw_tcn_core #(
     );
 
     // -----------------------------------------------------------------------
-    // Circular Delay-Line Arena Submodule & Modular Causal Tap Addressing
+    // Circular Delay-Line Arena Submodule & Registered Tap Addressing
     // -----------------------------------------------------------------------
-    logic [11:0] tap_rev;
-    logic [11:0] tap_lag;
-    logic [11:0] wp_ext;
-    logic [11:0] fifo_off;
-    logic [9:0]  arena_rd_slot;
-    logic [12:0] arena_rd_addr;
-    logic        arena_rd_zero;
-    logic [63:0] arena_rdata;
+    logic [11:0] comb_tap_rev;
+    logic [11:0] comb_tap_lag;
+    logic [11:0] comb_wp_ext;
+    logic [11:0] comb_fifo_off;
+    logic [9:0]  comb_tap_slot;
+    logic        comb_tap_zero;
+    logic        comb_tap_is_cur;
 
+    logic [12:0] arena_rd_addr;
+    logic [63:0] arena_rdata;
     logic        arena_wr_en;
     logic [9:0]  arena_wr_slot;
     logic [12:0] arena_wr_addr;
     logic [63:0] arena_wr_data;
 
     always_comb begin
-        tap_rev = {8'd0, d_kernel_size} - 12'd1 - {8'd0, wk_idx};
-        tap_lag = {8'd0, tap_rev[3:0]} * {4'd0, d_dilation};
-        wp_ext  = {2'd0, cur_wp};
-        if (wp_ext >= tap_lag) begin
-            fifo_off = wp_ext - tap_lag;
+        comb_tap_rev = {8'd0, d_kernel_size} - 12'd1 - {8'd0, wk_idx};
+        comb_tap_lag = {8'd0, comb_tap_rev[3:0]} * {4'd0, d_dilation};
+        comb_wp_ext  = {2'd0, cur_wp};
+        if (comb_wp_ext >= comb_tap_lag) begin
+            comb_fifo_off = comb_wp_ext - comb_tap_lag;
         end else begin
-            fifo_off = wp_ext + d_fifo_depth - tap_lag;
+            comb_fifo_off = comb_wp_ext + d_fifo_depth - comb_tap_lag;
         end
-        arena_rd_slot = d_fifo_base[9:0] + fifo_off[9:0];
-        arena_rd_addr = {arena_rd_slot, sl_idx[2:0]};
-        arena_rd_zero = (tap_lag > {1'b0, frames_seen});
+        comb_tap_slot   = d_fifo_base[9:0] + comb_fifo_off[9:0];
+        comb_tap_zero   = (comb_tap_lag > {1'b0, frames_seen});
+        comb_tap_is_cur = (comb_tap_lag == 12'd0) || !d_has_fifo;
+
+        // Driven purely from flip-flops into the 64-M9K arena!
+        arena_rd_addr = {tap_slot_q, sl_idx[2:0]};
 
         arena_wr_en   = (state == S_LAYER_WB) && d_has_fifo;
         arena_wr_slot = d_fifo_base[9:0] + cur_wp;
@@ -180,22 +196,17 @@ module cw_tcn_core #(
         .wr_addr      (arena_wr_addr),
         .wr_data      (arena_wr_data),
         .rd_addr      (arena_rd_addr),
-        .rd_zero_mask (arena_rd_zero),
+        .rd_zero_mask (tap_zero_q),
         .rd_data      (arena_rdata)
     );
 
     // -----------------------------------------------------------------------
-    // 8-Lane INT8 MAC + 2-Stage Pipelined Requantizer Submodule
+    // 8-Lane INT8 MAC + Pipelined Requantizer Submodule
     // -----------------------------------------------------------------------
-    wire [63:0]         mac_x_word = use_cur_q ? cur_word_q : arena_rdata;
     logic [127:0]       lane_prods_packed;
     logic signed [31:0] lane_prods_s32 [0:7];
     logic signed [31:0] dot8_sum;
-
     logic               req_mul_en;
-    logic signed [31:0] req_acc_in;
-    logic signed [15:0] req_mult_in;
-    logic signed [7:0]  req_res_sample;
     logic [7:0]         quant_i8_out;
     logic signed [15:0] head_i16_out;
 
@@ -206,30 +217,19 @@ module cw_tcn_core #(
                 lane_prods_packed[16*g +: 16]
             });
         end
-        req_mul_en     = (state == S_DW_REQ_MUL) || (state == S_DN_REQ_MUL);
-        if (state == S_DW_REQ_MUL) begin
-            req_acc_in     = acc_lanes[ln_idx[2:0]];
-            req_mult_in    = dw_mults[ln_idx[2:0]];
-            req_res_sample = 8'sd0;
-        end else begin
-            req_acc_in     = dn_acc;
-            req_mult_in    = dn_mult;
-            req_res_sample = $signed(
-                vbuf[d_res_buf][co_idx[5:3]][8*co_idx[2:0] +: 8]
-            );
-        end
+        req_mul_en = (state == S_DW_REQ_MUL) || (state == S_DN_REQ_MUL);
     end
 
     tcn_mac8_engine u_mac8 (
         .clk               (clk),
-        .w_word            (rom_w_rdata),
-        .x_word            (mac_x_word),
+        .w_word            (mac_w_q),
+        .x_word            (mac_x_q),
         .lane_prods_packed (lane_prods_packed),
         .dot8_sum          (dot8_sum),
         .mul_en            (req_mul_en),
-        .acc_in            (req_acc_in),
-        .mult_in           (req_mult_in),
-        .res_sample_in     (req_res_sample),
+        .acc_in            (req_acc_q),
+        .mult_in           (req_mult_q),
+        .res_sample_in     (req_res_q),
         .res_mult_in       (d_res_mult),
         .shift_in          (d_shift),
         .res_shift_in      (d_res_shift),
@@ -256,7 +256,7 @@ module cw_tcn_core #(
         .char_valid   (char_valid)
     );
 
-    assign busy = (state != S_IDLE) || frame_commit_pulse;
+    assign busy = (state != S_IDLE) || frame_commit_pulse || frame_done;
 
     /* verilator lint_off UNUSEDSIGNAL */
     wire unused_bits = &{
@@ -267,13 +267,30 @@ module cw_tcn_core #(
         d_bias_base[11],
         d_fifo_base[11:10],
         w_ptr[15:14],
-        tap_rev[11:4],
-        fifo_off[11:10],
+        comb_tap_rev[11:4],
+        comb_fifo_off[11:10],
         ln_idx[3],
         wb_sl[3],
         co_idx[7:6]
     };
     /* verilator lint_on UNUSEDSIGNAL */
+
+    // Pure data pipeline registers without async reset
+    always_ff @(posedge clk) begin
+        mac_w_q <= rom_w_rdata;
+        mac_x_q <= use_cur_q ? cur_word_q : arena_rdata;
+        if (state == S_DW_REQ_LOAD) begin
+            req_acc_q  <= acc_lanes[ln_idx[2:0]];
+            req_mult_q <= dw_mults[ln_idx[2:0]];
+            req_res_q  <= 8'sd0;
+        end else if (state == S_DN_REQ_LOAD) begin
+            req_acc_q  <= dn_acc;
+            req_mult_q <= dn_mult;
+            req_res_q  <= $signed(
+                vbuf[d_res_buf][co_idx[5:3]][8*co_idx[2:0] +: 8]
+            );
+        end
+    end
 
     // -----------------------------------------------------------------------
     // Micro-Sequencer Control FSM
@@ -296,6 +313,9 @@ module cw_tcn_core #(
             frame_commit_pulse <= 1'b0;
             dn_acc             <= 32'sd0;
             dn_mult            <= 16'sd0;
+            tap_slot_q         <= 10'd0;
+            tap_zero_q         <= 1'b0;
+            tap_is_cur_q       <= 1'b0;
             use_cur_q          <= 1'b0;
             cur_word_q         <= 64'd0;
             head_logit_valid   <= 1'b0;
@@ -352,7 +372,6 @@ module cw_tcn_core #(
 
                 S_DESC_LATCH: begin
                     if (!rom_desc_rdata[127]) begin
-                        // End of valid descriptor table -> commit frame
                         if (frames_seen < 11'd1024) begin
                             frames_seen <= frames_seen + 11'd1;
                         end
@@ -388,18 +407,29 @@ module cw_tcn_core #(
                     dw_mults[ln_idx[2:0]]  <= $signed(rom_mult_rdata);
                     if (ln_idx == 4'd7) begin
                         wk_idx <= 4'd0;
-                        state  <= S_DW_MAC_WAIT;
+                        state  <= S_DW_TAP_PREP;
                     end else begin
                         ln_idx <= ln_idx + 4'd1;
                         state  <= S_DW_BIAS_WAIT;
                     end
                 end
 
+                S_DW_TAP_PREP: begin
+                    tap_slot_q   <= comb_tap_slot;
+                    tap_zero_q   <= comb_tap_zero;
+                    tap_is_cur_q <= comb_tap_is_cur;
+                    state        <= S_DW_MAC_WAIT;
+                end
+
                 S_DW_MAC_WAIT: begin
-                    use_cur_q  <= (tap_lag == 12'd0) || !d_has_fifo;
+                    use_cur_q  <= tap_is_cur_q;
                     cur_word_q <= vbuf[d_src_buf][sl_idx[2:0]];
                     w_ptr      <= w_ptr + 16'd1;
-                    state      <= S_DW_MAC_ACC;
+                    state      <= S_DW_MAC_PIPE;
+                end
+
+                S_DW_MAC_PIPE: begin
+                    state <= S_DW_MAC_ACC;
                 end
 
                 S_DW_MAC_ACC: begin
@@ -408,11 +438,15 @@ module cw_tcn_core #(
                     end
                     if (wk_idx + 4'd1 >= d_kernel_size) begin
                         ln_idx <= 4'd0;
-                        state  <= S_DW_REQ_MUL;
+                        state  <= S_DW_REQ_LOAD;
                     end else begin
                         wk_idx <= wk_idx + 4'd1;
-                        state  <= S_DW_MAC_WAIT;
+                        state  <= S_DW_TAP_PREP;
                     end
+                end
+
+                S_DW_REQ_LOAD: begin
+                    state <= S_DW_REQ_MUL;
                 end
 
                 S_DW_REQ_MUL: begin
@@ -433,7 +467,7 @@ module cw_tcn_core #(
                         end
                     end else begin
                         ln_idx <= ln_idx + 4'd1;
-                        state  <= S_DW_REQ_MUL;
+                        state  <= S_DW_REQ_LOAD;
                     end
                 end
 
@@ -449,14 +483,25 @@ module cw_tcn_core #(
                     dn_mult <= $signed(rom_mult_rdata);
                     wk_idx  <= 4'd0;
                     sl_idx  <= 4'd0;
-                    state   <= S_DN_MAC_WAIT;
+                    state   <= S_DN_TAP_PREP;
+                end
+
+                S_DN_TAP_PREP: begin
+                    tap_slot_q   <= comb_tap_slot;
+                    tap_zero_q   <= comb_tap_zero;
+                    tap_is_cur_q <= comb_tap_is_cur;
+                    state        <= S_DN_MAC_WAIT;
                 end
 
                 S_DN_MAC_WAIT: begin
-                    use_cur_q  <= (tap_lag == 12'd0) || !d_has_fifo;
+                    use_cur_q  <= tap_is_cur_q;
                     cur_word_q <= vbuf[d_src_buf][sl_idx[2:0]];
                     w_ptr      <= w_ptr + 16'd1;
-                    state      <= S_DN_MAC_ACC;
+                    state      <= S_DN_MAC_PIPE;
+                end
+
+                S_DN_MAC_PIPE: begin
+                    state <= S_DN_MAC_ACC;
                 end
 
                 S_DN_MAC_ACC: begin
@@ -468,11 +513,15 @@ module cw_tcn_core #(
                         sl_idx <= 4'd0;
                         if (wk_idx + 4'd1 < d_kernel_size) begin
                             wk_idx <= wk_idx + 4'd1;
-                            state  <= S_DN_MAC_WAIT;
+                            state  <= S_DN_TAP_PREP;
                         end else begin
-                            state <= S_DN_REQ_MUL;
+                            state <= S_DN_REQ_LOAD;
                         end
                     end
+                end
+
+                S_DN_REQ_LOAD: begin
+                    state <= S_DN_REQ_MUL;
                 end
 
                 S_DN_REQ_MUL: begin

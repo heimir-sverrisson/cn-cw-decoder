@@ -1,8 +1,9 @@
-"""Host CLI for streaming CW STFT frames and decoding QSOs on DE10-Lite."""
+"""Host CLI for streaming CW audio and STFT frames to DE10-Lite JTAG-UART."""
 
 from __future__ import annotations
 
 import argparse
+import base64
 import logging
 import queue
 import shutil
@@ -18,7 +19,7 @@ from typing import Final, Protocol
 import numpy as np
 from numpy.typing import NDArray
 
-from cw_features import StreamingCwFrontend
+from cw_features import FRONTEND_SAMPLE_RATE, StreamingCwFrontend
 from cw_tokenizer import compute_cer
 from pack_de10_roms import unpack_u64_to_8x_i8
 from wav_spectrogram import load_wav_mono
@@ -29,7 +30,9 @@ BANNER_PREFIXES: Final[tuple[str, ...]] = (
     "juart-terminal:",
     "nios2-terminal:",
 )
-FAST_PIPELINE_WINDOW: Final[int] = 6
+PCM_BLOCK_SAMPLES: Final[int] = 24
+FAST_PCM_SYNC_BLOCKS: Final[int] = 64
+FAST_STFT_SYNC_FRAMES: Final[int] = 110
 DEFAULT_TAIL_SECONDS: Final[float] = 1.0
 
 
@@ -106,7 +109,7 @@ class SubprocessJtagTransport:
     def read_line(self, timeout_s: float) -> str | None:
         """Pop next non-banner FPGA response line within timeout_s."""
         try:
-            return self._lines.get(timeout=max(0.001, timeout_s))
+            return self._lines.get(timeout=max(0.0005, timeout_s))
         except queue.Empty:
             return None
 
@@ -160,13 +163,36 @@ def find_jtag_terminal_binary(explicit: str | None = None) -> str:
 
 def format_stft_frame_cmd(
     frame_i8: Sequence[int] | NDArray[np.int8],
+    quiet: bool = False,
 ) -> str:
-    """Encode 16 int8 STFT bins [0..127] into a Ctrl-D-safe 'F <32hex>' cmd."""
+    """Encode 16 int8 STFT bins [0..127] into 'F <32hex>' or 'S <32hex>'."""
     vals = [int(v) for v in frame_i8]
     if len(vals) != 16:
         raise ValueError(f"Expected 16 STFT bins, got {len(vals)}")
     hex_body = "".join(f"{v & 0xFF:02x}" for v in vals)
-    return f"F {hex_body}"
+    prefix = "S" if quiet else "F"
+    return f"{prefix} {hex_body}"
+
+
+def format_pcm_block_cmds(pcm_i16: NDArray[np.int16]) -> list[str]:
+    """Pack signed 16-bit PCM array into Base64 'W <b64>' & 'A <4hex>' cmds."""
+    flat = np.asarray(pcm_i16, dtype="<i2").reshape(-1)
+    cmds: list[str] = []
+    idx = 0
+    n_total = int(flat.size)
+
+    while idx + 3 <= n_total:
+        chunk_len = min(PCM_BLOCK_SAMPLES, ((n_total - idx) // 3) * 3)
+        raw_bytes = flat[idx : idx + chunk_len].tobytes()
+        b64_str = base64.b64encode(raw_bytes).decode("ascii")
+        cmds.append(f"W {b64_str}")
+        idx += chunk_len
+
+    while idx < n_total:
+        val = int(flat[idx]) & 0xFFFF
+        cmds.append(f"A {val:04x}")
+        idx += 1
+    return cmds
 
 
 def parse_decoded_char_from_reply(reply: str) -> str:
@@ -209,6 +235,25 @@ def load_packed_stft_hex(hex_path: str | Path) -> NDArray[np.int8]:
     return np.asarray(rows, dtype=np.int8)
 
 
+def load_wav_pcm16(
+    wav_path: str | Path,
+    tail_s: float = DEFAULT_TAIL_SECONDS,
+) -> NDArray[np.int16]:
+    """Load an 8 kHz .wav(.gz) file into signed 16-bit PCM with tail pad."""
+    rate, samples = load_wav_mono(wav_path)
+    if rate != FRONTEND_SAMPLE_RATE:
+        raise ValueError(
+            f"Expected {FRONTEND_SAMPLE_RATE} Hz audio, got {rate} Hz"
+        )
+    tail_n = max(0, int(round(tail_s * FRONTEND_SAMPLE_RATE)))
+    padded = (
+        np.concatenate((samples, np.zeros(tail_n, dtype=np.float32)))
+        if tail_n > 0
+        else samples
+    )
+    return np.round(np.clip(padded, -1.0, 1.0) * 32767.0).astype(np.int16)
+
+
 def extract_wav_stft_int8(
     wav_path: str | Path,
     tail_s: float = DEFAULT_TAIL_SECONDS,
@@ -236,7 +281,7 @@ class De10HostClient:
     def __init__(
         self,
         transport: LineTransport,
-        timeout_s: float = 2.0,
+        timeout_s: float = 5.0,
     ) -> None:
         self._tr: LineTransport = transport
         self._timeout_s: float = timeout_s
@@ -267,7 +312,7 @@ class De10HostClient:
         return resp
 
     def reset_board(self) -> str:
-        """Send RESET ('R') to clear marquee, S-meter, CTC, and TCN FIFOs."""
+        """Send RESET ('R') to clear marquee, S-meter, DSP, CTC, and FIFOs."""
         self._tr.write_line("R")
         resp = self._tr.read_line(self._timeout_s)
         if resp is None:
@@ -297,6 +342,27 @@ class De10HostClient:
             sleep_fn(char_delay_s)
         return replies
 
+    def _sync_ping_barrier(
+        self,
+        chars: list[str],
+        on_char: Callable[[str], None] | None,
+    ) -> None:
+        """Send 'P' barrier and drain any 'D <HH>' chars until 'OK DE10 CW'."""
+        self._tr.write_line("P")
+        while True:
+            resp = self._tr.read_line(self._timeout_s)
+            if resp is None:
+                raise TimeoutError(
+                    "Timed out waiting for DE10-Lite sync barrier"
+                )
+            ch = parse_decoded_char_from_reply(resp)
+            if ch:
+                chars.append(ch)
+                if on_char is not None:
+                    on_char(ch)
+            if resp.startswith("OK DE10"):
+                return
+
     def _collect_reply(
         self,
         replies: list[str],
@@ -319,7 +385,7 @@ class De10HostClient:
         on_char: Callable[[str], None] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> list[str]:
-        """Stream (T, 16) INT8 STFT frames with sliding-window flow control."""
+        """Stream (T, 16) INT8 STFT frames with 'F_OK' replies."""
         if frames_i8.ndim != 2 or frames_i8.shape[1] != 16:
             raise ValueError(
                 f"Expected STFT array (T, 16), got {frames_i8.shape}"
@@ -329,7 +395,7 @@ class De10HostClient:
         inflight = 0
 
         for row in frames_i8:
-            self._tr.write_line(format_stft_frame_cmd(row))
+            self._tr.write_line(format_stft_frame_cmd(row, quiet=False))
             inflight += 1
             if inflight >= window:
                 self._collect_reply(replies, on_char)
@@ -350,23 +416,67 @@ class De10HostClient:
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> str:
         """Reset TCN state, stream STFT frames, and return decoded CW text."""
+        if frames_i8.ndim != 2 or frames_i8.shape[1] != 16:
+            raise ValueError(
+                f"Expected STFT array (T, 16), got {frames_i8.shape}"
+            )
         self.reset_board()
-        delay_s = 0.0 if fast else 0.008
-        window = FAST_PIPELINE_WINDOW if fast else 1
         chars: list[str] = []
 
-        def _handle(ch: str) -> None:
-            chars.append(ch)
-            if on_char is not None:
-                on_char(ch)
+        if not fast:
 
-        self.stream_stft_frames(
-            frames_i8,
-            frame_delay_s=delay_s,
-            max_inflight=window,
-            on_char=_handle,
-            sleep_fn=sleep_fn,
-        )
+            def _handle(ch: str) -> None:
+                chars.append(ch)
+                if on_char is not None:
+                    on_char(ch)
+
+            self.stream_stft_frames(
+                frames_i8,
+                frame_delay_s=0.008,
+                max_inflight=1,
+                on_char=_handle,
+                sleep_fn=sleep_fn,
+            )
+            return " ".join("".join(chars).split())
+
+        # Fast quiet-STFT streaming ('S <32hex>') into 8 KiB JTAG-UART RX FIFO
+        unsynced = 0
+        for row in frames_i8:
+            self._tr.write_line(format_stft_frame_cmd(row, quiet=True))
+            unsynced += 1
+            if unsynced >= FAST_STFT_SYNC_FRAMES:
+                self._sync_ping_barrier(chars, on_char)
+                unsynced = 0
+        if unsynced > 0:
+            self._sync_ping_barrier(chars, on_char)
+        return " ".join("".join(chars).split())
+
+    def decode_pcm_samples(
+        self,
+        pcm_i16: NDArray[np.int16],
+        fast: bool = False,
+        on_char: Callable[[str], None] | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> str:
+        """Stream 8 kHz 16-bit PCM audio through DE10 on-chip STFT+AGC+TCN."""
+        self.reset_board()
+        cmds = format_pcm_block_cmds(pcm_i16)
+        chars: list[str] = []
+        sync_every = FAST_PCM_SYNC_BLOCKS if fast else 16
+        block_delay = 0.0 if fast else (PCM_BLOCK_SAMPLES / 8000.0)
+        unsynced = 0
+
+        for cmd in cmds:
+            self._tr.write_line(cmd)
+            unsynced += 1
+            if block_delay > 0.0 and cmd.startswith("W "):
+                sleep_fn(block_delay)
+            if unsynced >= sync_every:
+                self._sync_ping_barrier(chars, on_char)
+                unsynced = 0
+
+        if unsynced > 0:
+            self._sync_ping_barrier(chars, on_char)
         return " ".join("".join(chars).split())
 
 
@@ -393,13 +503,59 @@ def _print_live_char(ch: str) -> None:
     sys.stdout.flush()
 
 
-def _run_wav_decode(client: De10HostClient, args: argparse.Namespace) -> None:
-    """Extract STFT frames from a .wav(.gz) file and decode on DE10-Lite."""
+def _run_pcm_wav_decode(
+    client: De10HostClient,
+    args: argparse.Namespace,
+) -> None:
+    """Stream raw 8 kHz 16-bit PCM audio from .wav(.gz) to DE10 DSP+TCN."""
+    assert args.wav is not None
+    pcm16 = load_wav_pcm16(args.wav)
+    if args.max_frames > 0:
+        max_samples = 128 + max(0, args.max_frames - 1) * 64
+        pcm16 = pcm16[:max_samples]
+    audio_dur_s = float(pcm16.size) / float(FRONTEND_SAMPLE_RATE)
+    logger.info(
+        "Streaming %d PCM samples (%.1f s audio) from %s to on-chip STFT+TCN "
+        "(fast=%s)...",
+        pcm16.size,
+        audio_dur_s,
+        args.wav,
+        args.fast,
+    )
+    t0 = time.monotonic()
+    transcript = client.decode_pcm_samples(
+        pcm16,
+        fast=bool(args.fast),
+        on_char=_print_live_char,
+    )
+    elapsed_s = max(1e-6, time.monotonic() - t0)
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+    logger.info(
+        "On-chip STFT+TCN decoded %.1f s audio in %.2f s (%.2fx real-time): "
+        "%s",
+        audio_dur_s,
+        elapsed_s,
+        audio_dur_s / elapsed_s,
+        transcript,
+    )
+    ref_txt = _infer_reference_text(args.wav, args.ref_text)
+    if ref_txt is not None:
+        cer = compute_cer(ref_txt, transcript) * 100.0
+        logger.info("End-to-end DE10-Lite PCM->Text CER: %.2f%%", cer)
+
+
+def _run_host_stft_wav_decode(
+    client: De10HostClient,
+    args: argparse.Namespace,
+) -> None:
+    """Extract STFT frames on host PC and decode on DE10-Lite TCN."""
+    assert args.decode_wav is not None
     frames = extract_wav_stft_int8(args.decode_wav)
     if args.max_frames > 0:
         frames = frames[: args.max_frames]
     logger.info(
-        "Streaming %d STFT frames from %s (fast=%s)...",
+        "Streaming %d host-extracted STFT frames from %s (fast=%s)...",
         len(frames),
         args.decode_wav,
         args.fast,
@@ -414,10 +570,11 @@ def _run_wav_decode(client: De10HostClient, args: argparse.Namespace) -> None:
     sys.stdout.write("\n")
     sys.stdout.flush()
     logger.info(
-        "Decoded %d frames in %.2f s (%.1f fps): %s",
+        "Decoded %d STFT frames in %.2f s (%.1f fps = %.2fx real-time): %s",
         len(frames),
         elapsed_s,
         len(frames) / elapsed_s,
+        (len(frames) / 125.0) / elapsed_s,
         transcript,
     )
     ref_txt = _infer_reference_text(args.decode_wav, args.ref_text)
@@ -429,7 +586,7 @@ def _run_wav_decode(client: De10HostClient, args: argparse.Namespace) -> None:
 def build_arg_parser() -> argparse.ArgumentParser:
     """Create CLI argument parser for DE10-Lite JTAG-UART CW decoding."""
     parser = argparse.ArgumentParser(
-        description="Communicate with DE10-Lite CW decoder over JTAG-UART."
+        description="Stream CW audio or STFT frames to DE10-Lite FPGA decoder."
     )
     parser.add_argument(
         "--terminal",
@@ -451,7 +608,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--reset",
         action="store_true",
-        help="Send soft RESET ('R') to clear display, CTC, and TCN FIFOs.",
+        help="Send soft RESET ('R') to clear display, DSP, CTC, and TCN.",
     )
     parser.add_argument(
         "--marquee",
@@ -466,6 +623,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Per-character marquee scroll delay in ms (0 for instant).",
     )
     parser.add_argument(
+        "--wav",
+        type=Path,
+        default=None,
+        help="Stream raw 8 kHz 16-bit PCM from .wav(.gz) to on-chip STFT+TCN.",
+    )
+    parser.add_argument(
         "--demo-stft",
         type=Path,
         nargs="?",
@@ -477,7 +640,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--decode-wav",
         type=Path,
         default=None,
-        help="Decode an 8 kHz .wav or .wav.gz QSO file on the DE10-Lite TCN.",
+        help="Extract STFT on PC from .wav(.gz) and decode on DE10-Lite TCN.",
     )
     parser.add_argument(
         "--ref-text",
@@ -488,13 +651,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--fast",
         action="store_true",
-        help="Stream STFT frames at full pipelined USB-Blaster throughput.",
+        help="Stream at full 8 KiB FIFO pipelined USB-Blaster throughput.",
     )
     parser.add_argument(
         "--max-frames",
         type=int,
         default=0,
-        help="Optional cap on frames streamed (0 = all frames in input).",
+        help="Optional cap on frames streamed (0 = entire file).",
     )
     return parser
 
@@ -516,6 +679,7 @@ def main(argv: list[str] | None = None) -> int:
         has_action = (
             args.reset
             or args.marquee is not None
+            or args.wav is not None
             or args.demo_stft is not None
             or args.decode_wav is not None
         )
@@ -544,8 +708,10 @@ def main(argv: list[str] | None = None) -> int:
                 len(frames),
                 transcript,
             )
+        if args.wav is not None:
+            _run_pcm_wav_decode(client, args)
         if args.decode_wav is not None:
-            _run_wav_decode(client, args)
+            _run_host_stft_wav_decode(client, args)
     return 0
 
 

@@ -640,6 +640,12 @@ def pack_export_for_de10(
         with np.load(golden_path) as g_npz:
             stft_q = g_npz["stft_q_i8"][:verify_frames]
             ref_logits = g_npz["logits_i16"][:verify_frames]
+            pcm_need = 128 + max(0, int(stft_q.shape[0]) - 1) * 64
+            pcm16_slice = (
+                g_npz["pcm16"][:pcm_need]
+                if "pcm16" in g_npz
+                else np.zeros(0, dtype=np.int16)
+            )
         sim_logits = simulate_packed_roms(out, stft_q)
         if not np.array_equal(sim_logits, ref_logits):
             max_err = int(np.max(np.abs(sim_logits - ref_logits)))
@@ -649,7 +655,12 @@ def pack_export_for_de10(
             )
         verified_n = int(stft_q.shape[0])
 
-        # Write 64-bit packed golden STFT frames and expected argmax IDs
+        # Write 64-bit packed golden STFT frames, PCM16, & expected argmax IDs
+        if pcm16_slice.size > 0:
+            pcm_vals = [int(v) & 0xFFFF for v in pcm16_slice]
+            _write_fixed_hex(
+                out / "golden_pcm16.hex", pcm_vals, len(pcm_vals), 4
+            )
         stft_words: list[int] = []
         for t in range(verified_n):
             row = [int(v) for v in stft_q[t]]

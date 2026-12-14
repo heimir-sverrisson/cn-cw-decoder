@@ -73,7 +73,7 @@ module jtag_uart_link (
     } state_t;
 
     state_t      state;
-    logic [7:0]  poll_div;
+    logic [3:0]  poll_div;
     logic [15:0] tx_drop_timer;
     logic        pop_tx;
 
@@ -108,7 +108,7 @@ module jtag_uart_link (
             av_writedata   <= 32'd0;
             rx_data        <= 8'd0;
             rx_valid       <= 1'b0;
-            poll_div       <= 8'd0;
+            poll_div       <= 4'd0;
             tx_drop_timer  <= 16'd0;
             pop_tx         <= 1'b0;
         end else begin
@@ -120,13 +120,13 @@ module jtag_uart_link (
                     av_chipselect <= 1'b0;
                     av_read_n     <= 1'b1;
                     av_write_n    <= 1'b1;
-                    poll_div      <= poll_div + 8'd1;
+                    poll_div      <= poll_div + 4'd1;
                     if (!tx_empty) begin
                         av_chipselect <= 1'b1;
                         av_address    <= 1'b1;
                         av_read_n     <= 1'b0;
                         state         <= ST_CHECK_WSPC;
-                    end else if (rx_ready && poll_div == 8'd31) begin
+                    end else if (rx_ready && poll_div == 4'd15) begin
                         av_chipselect <= 1'b1;
                         av_address    <= 1'b0;
                         av_read_n     <= 1'b0;
@@ -183,7 +183,7 @@ module jtag_uart_link (
                         av_write_n    <= 1'b1;
                         pop_tx        <= 1'b1;
                         // Force an RX poll after a clean 1-cycle idle bus gap.
-                        poll_div      <= 8'd30;
+                        poll_div      <= 4'd14;
                         state         <= ST_IDLE_GAP;
                     end
                 end
