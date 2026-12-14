@@ -63,7 +63,7 @@ module ctc_greedy_decoder (
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            best_val       <= -16'sd32768;
+            best_val       <= $signed(16'h8000);
             best_id        <= 6'd0;
             prev_id        <= 6'h3F;
             last_was_space <= 1'b1;
@@ -72,7 +72,7 @@ module ctc_greedy_decoder (
             char_out       <= 8'd0;
             char_valid     <= 1'b0;
         end else if (soft_rst) begin
-            best_val       <= -16'sd32768;
+            best_val       <= $signed(16'h8000);
             best_id        <= 6'd0;
             prev_id        <= 6'h3F;
             last_was_space <= 1'b1;

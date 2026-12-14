@@ -116,7 +116,7 @@ module tcn_mac8_engine (
         if (pre_relu_s64 > 64'sd32767) begin
             head_i16_out = 16'sd32767;
         end else if (pre_relu_s64 < -64'sd32768) begin
-            head_i16_out = -16'sd32768;
+            head_i16_out = $signed(16'h8000);
         end else begin
             head_i16_out = pre_relu_s64[15:0];
         end

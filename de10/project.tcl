@@ -7,6 +7,7 @@ set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
 set_global_assignment -name MIN_CORE_JUNCTION_TEMP 0
 set_global_assignment -name MAX_CORE_JUNCTION_TEMP 85
 set_global_assignment -name NUM_PARALLEL_PROCESSORS 8
+set_global_assignment -name VERILOG_CONSTANT_LOOP_LIMIT 16384
 set_global_assignment -name INTERNAL_FLASH_UPDATE_MODE "SINGLE IMAGE WITH ERAM"
 
 set_global_assignment -name QIP_FILE ip/jtag_uart/synthesis/jtag_uart.qip

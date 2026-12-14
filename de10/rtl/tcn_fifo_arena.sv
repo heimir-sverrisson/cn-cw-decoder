@@ -18,13 +18,6 @@ module tcn_fifo_arena (
 );
     (* ramstyle = "M9K" *) logic [63:0] arena_ram [0:8191];
 
-    integer idx;
-    initial begin
-        for (idx = 0; idx < 8192; idx = idx + 1) begin
-            arena_ram[idx] = 64'd0;
-        end
-    end
-
     logic [63:0] raw_rdata;
     logic        zero_mask_q;
 
