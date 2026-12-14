@@ -200,6 +200,21 @@ def test_host_client_fast_stft_and_pcm_streaming() -> None:
 
     assert fake.closed is True
 
+    # Verify retry & stale-reply draining on ping/reset_board
+    stale_tr = FakeJtagTransport()
+    stale_tr.replies.extend(["ERR", "D 43 C"])
+    with De10HostClient(stale_tr, timeout_s=0.1) as client2:
+        assert client2.reset_board() == "OK RST"
+        stale_tr.replies.append("ERR")
+        assert client2.ping() == "OK DE10 CW"
+
+    silent = FakeJtagTransport(drop_replies=True)
+    client_timeout = De10HostClient(silent, timeout_s=0.03)
+    with pytest.raises(TimeoutError, match="PING"):
+        client_timeout.ping()
+    with pytest.raises(TimeoutError, match="RESET"):
+        client_timeout.reset_board()
+
 
 def test_load_wav_pcm16_and_extract_stft(tmp_path: Path) -> None:
     """Verify 8 kHz .wav.gz PCM16 and STFT loading helpers."""

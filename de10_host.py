@@ -31,8 +31,8 @@ BANNER_PREFIXES: Final[tuple[str, ...]] = (
     "nios2-terminal:",
 )
 PCM_BLOCK_SAMPLES: Final[int] = 24
-FAST_PCM_SYNC_BLOCKS: Final[int] = 12
-FAST_STFT_SYNC_FRAMES: Final[int] = 22
+FAST_PCM_SYNC_BLOCKS: Final[int] = 8
+FAST_STFT_SYNC_FRAMES: Final[int] = 16
 DEFAULT_TAIL_SECONDS: Final[float] = 1.0
 
 
@@ -79,6 +79,7 @@ class SubprocessJtagTransport:
             bufsize=1,
         )
         self._lines: queue.Queue[str] = queue.Queue()
+        self._ready_event: threading.Event = threading.Event()
         self._closed: bool = False
         self._reader: threading.Thread = threading.Thread(
             target=self._pump_stdout,
@@ -95,8 +96,16 @@ class SubprocessJtagTransport:
                 continue
             if clean.startswith(BANNER_PREFIXES):
                 logger.info("%s", clean)
+                if "Ctrl-C" in clean:
+                    self._ready_event.set()
                 continue
+            self._ready_event.set()
             self._lines.put(clean)
+
+    def wait_until_ready(self, timeout_s: float = 5.0) -> None:
+        """Block until juart-terminal prints its ready banner on stdout."""
+        self._ready_event.wait(timeout=max(0.05, timeout_s))
+        time.sleep(0.15)
 
     def write_line(self, line: str) -> None:
         """Write an ASCII command line and flush stdin pipe."""
@@ -304,20 +313,42 @@ class De10HostClient:
         self._tr.close()
 
     def ping(self) -> str:
-        """Send PING ('P') and verify 'OK DE10 CW' reply."""
-        self._tr.write_line("P")
-        resp = self._tr.read_line(self._timeout_s)
-        if resp is None:
-            raise TimeoutError("Timed out waiting for DE10-Lite PING reply")
-        return resp
+        """Send PING ('P') and verify 'OK DE10 CW' reply (with retry)."""
+        step_wait = min(1.5, max(0.01, self._timeout_s / 3.0))
+        for attempt in range(3):
+            if attempt > 0:
+                self._tr.write_line("")
+            self._tr.write_line("P")
+            deadline = time.monotonic() + step_wait
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                resp = self._tr.read_line(rem)
+                if resp is None:
+                    break
+                if resp.startswith("OK DE10"):
+                    return resp
+        raise TimeoutError("Timed out waiting for DE10-Lite PING reply")
 
     def reset_board(self) -> str:
         """Send RESET ('R') to clear marquee, S-meter, DSP, CTC, and FIFOs."""
-        self._tr.write_line("R")
-        resp = self._tr.read_line(self._timeout_s)
-        if resp is None:
-            raise TimeoutError("Timed out waiting for DE10-Lite RESET reply")
-        return resp
+        step_wait = min(1.5, max(0.01, self._timeout_s / 3.0))
+        for attempt in range(3):
+            if attempt > 0:
+                self._tr.write_line("")
+            self._tr.write_line("R")
+            deadline = time.monotonic() + step_wait
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                resp = self._tr.read_line(rem)
+                if resp is None:
+                    break
+                if resp.startswith("OK RST"):
+                    return resp
+        raise TimeoutError("Timed out waiting for DE10-Lite RESET reply")
 
     def send_marquee(
         self,
@@ -673,7 +704,7 @@ def main(argv: list[str] | None = None) -> int:
     transport = SubprocessJtagTransport(binary=binary, cable=args.cable)
 
     with De10HostClient(transport) as client:
-        time.sleep(0.35)
+        transport.wait_until_ready(timeout_s=5.0)
         if args.reset:
             print(client.reset_board())
         has_action = (
