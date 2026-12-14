@@ -510,6 +510,36 @@ class De10HostClient:
             self._sync_ping_barrier(chars, on_char)
         return " ".join("".join(chars).split())
 
+    def run_diagnostics(self) -> list[tuple[str, bool, float]]:
+        """Run 7 escalating JTAG-UART & DSP/TCN probes; stop on first fail."""
+        probes: list[tuple[str, list[str]]] = [
+            ("1. PING ('P')", []),
+            ("2. Single hex PCM ('A 0100')", ["A 0100"]),
+            ("3. 16x hex PCM ('A 0100' x16)", ["A 0100"] * 16),
+            ("4. 128x hex PCM -> Frame 0 STFT+AGC+TCN", ["A 0100"] * 128),
+            ("5. Short 8-char Base64 ('W AAAAAAAA')", ["W AAAAAAAA"]),
+            ("6. Full 64-char Base64 ('W ' + 64x'A')", [f"W {'A' * 64}"]),
+            ("7. Burst 8x 64-char Base64 (538 B)", [f"W {'A' * 64}"] * 8),
+        ]
+        self.reset_board()
+        results: list[tuple[str, bool, float]] = []
+        chars: list[str] = []
+        for label, cmds in probes:
+            t0 = time.monotonic()
+            try:
+                for idx, cmd in enumerate(cmds):
+                    self._tr.write_line(cmd)
+                    if len(cmds) >= 32 and (idx + 1) % 16 == 0:
+                        self._sync_ping_barrier(chars, None)
+                self._sync_ping_barrier(chars, None)
+                dt_ms = (time.monotonic() - t0) * 1000.0
+                results.append((label, True, dt_ms))
+            except TimeoutError:
+                dt_ms = (time.monotonic() - t0) * 1000.0
+                results.append((label, False, dt_ms))
+                break
+        return results
+
 
 def _infer_reference_text(
     wav_path: Path,
@@ -532,6 +562,19 @@ def _print_live_char(ch: str) -> None:
     """Write a single decoded CW character to stdout immediately."""
     sys.stdout.write(ch)
     sys.stdout.flush()
+
+
+def _run_diagnostics(client: De10HostClient) -> None:
+    """Print escalating JTAG-UART probe results and SW[9] LED decode guide."""
+    for label, ok, dt_ms in client.run_diagnostics():
+        status = "PASS" if ok else "FAIL"
+        print(f"{status} {label} ({dt_ms:.1f} ms)")
+        if not ok:
+            print(
+                "Tip: Flip SW[9] UP and check LEDR[9:5] "
+                "(9=rx_ready, 8=dsp_busy, 7=tcn_busy, "
+                "6=pcm_valid, 5=pcm_ready)."
+            )
 
 
 def _run_pcm_wav_decode(
@@ -637,6 +680,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Send PING ('P') and print board response.",
     )
     parser.add_argument(
+        "--diag",
+        action="store_true",
+        help="Run 7 escalating JTAG-UART & DSP/TCN hardware probes.",
+    )
+    parser.add_argument(
         "--reset",
         action="store_true",
         help="Send soft RESET ('R') to clear display, DSP, CTC, and TCN.",
@@ -703,8 +751,12 @@ def main(argv: list[str] | None = None) -> int:
     binary = find_jtag_terminal_binary(args.terminal)
     transport = SubprocessJtagTransport(binary=binary, cable=args.cable)
 
-    with De10HostClient(transport) as client:
+    t_out = 4.0 if args.diag else 15.0
+    with De10HostClient(transport, timeout_s=t_out) as client:
         transport.wait_until_ready(timeout_s=5.0)
+        if args.diag:
+            _run_diagnostics(client)
+            return 0
         if args.reset:
             print(client.reset_board())
         has_action = (

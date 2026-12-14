@@ -197,6 +197,9 @@ def test_host_client_fast_stft_and_pcm_streaming() -> None:
         assert dec_pcm == "CQ"
         assert "".join(live_pcm) == "CQ"
         assert fake.decoded_pcm == pcm_in.tolist()
+        diag = client.run_diagnostics()
+        assert len(diag) == 7
+        assert all(ok for _, ok, _ in diag)
 
     assert fake.closed is True
 
