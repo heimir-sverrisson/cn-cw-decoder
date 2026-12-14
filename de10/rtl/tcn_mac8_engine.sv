@@ -1,7 +1,8 @@
-// 8-Lane INT8 x INT8 MAC datapath and 2-stage pipelined DSP dyadic
+// 8-Lane INT8 x INT8 MAC datapath and 3-stage pipelined DSP dyadic
 // requantizer + residual skip scaler for the DE10-Lite Causal CW TCN.
-// Bit-exact match to pack_de10_roms.py (_requant_scalar and
-// _apply_residual_and_clamp).
+// Stage 1 (mul_en):   registered 32x16 & 8x16 DSP multiplies
+// Stage 2 (shift_en): registered 64-bit round + arithmetic barrel shifts
+// Stage 3 (comb):     residual skip add + symmetric INT8 / INT16 clamp
 module tcn_mac8_engine (
     input  logic               clk,
 
@@ -18,9 +19,12 @@ module tcn_mac8_engine (
     input  logic signed [7:0]  res_sample_in,
     input  logic [15:0]        res_mult_in,
 
-    // Stage 2 (combinational round, arithmetic right-shift, residual, clamp)
+    // Stage 2 (registered round + variable arithmetic right-shift)
+    input  logic               shift_en,
     input  logic [5:0]         shift_in,
     input  logic [5:0]         res_shift_in,
+
+    // Stage 3 (combinational residual add + clamp from registered shifts)
     input  logic               has_res_in,
     input  logic               relu_in,
     output logic [7:0]         quant_i8_out,
@@ -29,9 +33,9 @@ module tcn_mac8_engine (
     // -----------------------------------------------------------------------
     // 1. 8-Lane INT8 x INT8 Parallel Multiplier + Reduction Tree
     // -----------------------------------------------------------------------
-    logic signed [7:0]  wb    [0:7];
-    logic signed [7:0]  xb    [0:7];
-    logic signed [15:0] prods [0:7];
+    logic signed [7:0]  wb     [0:7];
+    logic signed [7:0]  xb     [0:7];
+    logic signed [15:0] prods  [0:7];
     logic signed [16:0] sum_l1 [0:3];
     logic signed [17:0] sum_l2 [0:1];
     logic signed [18:0] sum_l3;
@@ -64,7 +68,7 @@ module tcn_mac8_engine (
     end
 
     // -----------------------------------------------------------------------
-    // 2. Registered DSP Multiply Stage (breaks 32x16 DSP + shifter path)
+    // 2. Stage 1: Registered DSP Multiply Stage
     // -----------------------------------------------------------------------
     logic signed [47:0] req_prod_q;
     logic signed [31:0] res_prod_q;
@@ -82,37 +86,59 @@ module tcn_mac8_engine (
     end
 
     // -----------------------------------------------------------------------
-    // 3. Dyadic Round-Shift, Optional Residual Skip Add, and Symmetric Clamp
+    // 3. Stage 2: Registered Dyadic Round + Variable Arithmetic Barrel Shift
     // -----------------------------------------------------------------------
-    logic signed [63:0] prod_s64;
-    logic signed [63:0] rbias_s64;
-    logic signed [63:0] shifted_s64;
+    logic signed [63:0] comb_prod_s64;
+    logic signed [63:0] comb_rbias_s64;
+    logic signed [63:0] comb_shifted_s64;
+    logic signed [63:0] comb_res_prod_s64;
+    logic signed [63:0] comb_res_rbias_s64;
+    logic signed [63:0] comb_res_shifted_s64;
+
+    logic signed [63:0] shifted_q;
+    logic signed [63:0] res_shifted_q;
+
+    always_comb begin
+        comb_prod_s64 = {{16{req_prod_q[47]}}, req_prod_q};
+        if (shift_in > 6'd0) begin
+            comb_rbias_s64 = 64'sd1 <<< (shift_in - 6'd1);
+        end else begin
+            comb_rbias_s64 = 64'sd0;
+        end
+        comb_shifted_s64 = (comb_prod_s64 + comb_rbias_s64) >>> shift_in;
+
+        comb_res_prod_s64 = {{32{res_prod_q[31]}}, res_prod_q};
+        if (res_shift_in > 6'd0) begin
+            comb_res_rbias_s64 = 64'sd1 <<< (res_shift_in - 6'd1);
+        end else begin
+            comb_res_rbias_s64 = 64'sd0;
+        end
+        comb_res_shifted_s64 = (comb_res_prod_s64 + comb_res_rbias_s64)
+                             >>> res_shift_in;
+    end
+
+    always_ff @(posedge clk) begin
+        if (shift_en) begin
+            shifted_q     <= comb_shifted_s64;
+            res_shifted_q <= comb_res_shifted_s64;
+        end
+    end
+
+    // -----------------------------------------------------------------------
+    // 4. Stage 3: Residual Skip Add & Symmetric INT8 / INT16 Clamp
+    // -----------------------------------------------------------------------
     logic signed [63:0] pre_relu_s64;
     logic signed [31:0] base_i8_s32;
-
-    logic signed [63:0] res_prod_s64;
-    logic signed [63:0] res_rbias_s64;
-    logic signed [63:0] res_shifted_s64;
     logic signed [63:0] summed_s64;
     logic signed [7:0]  clamped_i8;
 
     always_comb begin
-        prod_s64 = {{16{req_prod_q[47]}}, req_prod_q};
-        if (shift_in > 6'd0) begin
-            rbias_s64 = 64'sd1 <<< (shift_in - 6'd1);
-        end else begin
-            rbias_s64 = 64'sd0;
-        end
-        shifted_s64 = (prod_s64 + rbias_s64) >>> shift_in;
-
-        // Pre-residual ReLU only applies when relu_in && !has_res_in
-        if (relu_in && !has_res_in && (shifted_s64 < 64'sd0)) begin
+        if (relu_in && !has_res_in && (shifted_q < 64'sd0)) begin
             pre_relu_s64 = 64'sd0;
         end else begin
-            pre_relu_s64 = shifted_s64;
+            pre_relu_s64 = shifted_q;
         end
 
-        // Head INT16 output clamp [-32768, 32767]
         if (pre_relu_s64 > 64'sd32767) begin
             head_i16_out = 16'sd32767;
         end else if (pre_relu_s64 < -64'sd32768) begin
@@ -121,7 +147,6 @@ module tcn_mac8_engine (
             head_i16_out = pre_relu_s64[15:0];
         end
 
-        // Base INT8 clamp ([0, 127] if pre-ReLU else [-127, 127])
         if (relu_in && !has_res_in) begin
             if (pre_relu_s64 > 64'sd127) begin
                 base_i8_s32 = 32'sd127;
@@ -138,18 +163,9 @@ module tcn_mac8_engine (
             end
         end
 
-        // Optional dyadic residual skip add + post-add ReLU/INT8 clamp
-        res_prod_s64 = {{32{res_prod_q[31]}}, res_prod_q};
-        if (res_shift_in > 6'd0) begin
-            res_rbias_s64 = 64'sd1 <<< (res_shift_in - 6'd1);
-        end else begin
-            res_rbias_s64 = 64'sd0;
-        end
-        res_shifted_s64 = (res_prod_s64 + res_rbias_s64) >>> res_shift_in;
-
         if (has_res_in) begin
             summed_s64 = {{32{base_i8_s32[31]}}, base_i8_s32}
-                       + res_shifted_s64;
+                       + res_shifted_q;
             if (relu_in) begin
                 if (summed_s64 < 64'sd0) begin
                     clamped_i8 = 8'sd0;

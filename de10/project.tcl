@@ -8,7 +8,9 @@ set_global_assignment -name MIN_CORE_JUNCTION_TEMP 0
 set_global_assignment -name MAX_CORE_JUNCTION_TEMP 85
 set_global_assignment -name NUM_PARALLEL_PROCESSORS 8
 set_global_assignment -name VERILOG_CONSTANT_LOOP_LIMIT 16384
+set_global_assignment -name SAFE_STATE_MACHINE ON
 set_global_assignment -name INTERNAL_FLASH_UPDATE_MODE "SINGLE IMAGE WITH ERAM"
+set_instance_assignment -name GLOBAL_SIGNAL "GLOBAL CLOCK" -to clk_25_reg
 
 set_global_assignment -name QIP_FILE ip/jtag_uart/synthesis/jtag_uart.qip
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/jtag_uart_link.sv

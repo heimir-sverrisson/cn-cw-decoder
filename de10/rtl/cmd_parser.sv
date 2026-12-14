@@ -71,6 +71,8 @@ module cmd_parser (
     logic               pushing_a;
     logic signed [15:0] a_pcm_reg;
     logic               pushing_w;
+    logic               w_load_grp;
+    logic [47:0]        w_u48_q;
     logic [6:0]         w_grp_off;
     logic [6:0]         w_end_off;
     logic [1:0]         w_sub3;
@@ -120,27 +122,46 @@ module cmd_parser (
 
     integer i;
     logic [7:0]         comb_stft_bytes [0:15];
+    logic [6:0]         max_l0 [0:15];
+    logic [6:0]         max_l1 [0:7];
+    logic [6:0]         max_l2 [0:3];
+    logic [6:0]         max_l3 [0:1];
     logic [63:0]        comb_stft_lo;
     logic [63:0]        comb_stft_hi;
     logic [6:0]         comb_max_bin;
     logic signed [15:0] comb_a_pcm;
 
-    // Decode active 8-char Base64 block -> 3x signed 16-bit little-endian PCM
+    // Decode active 8-char Base64 block -> registered 48-bit -> 3x PCM16
     logic [47:0]        comb_b64_u48;
     logic signed [15:0] comb_w_pcm;
 
     always_comb begin
-        comb_max_bin = 7'd0;
         for (int k = 0; k < 16; k = k + 1) begin
             comb_stft_bytes[k] = {
                 hex_nibble(line_buf[2 + 2*k]),
                 hex_nibble(line_buf[3 + 2*k])
             };
-            if (!comb_stft_bytes[k][7]
-                && comb_stft_bytes[k][6:0] > comb_max_bin) begin
-                comb_max_bin = comb_stft_bytes[k][6:0];
-            end
+            max_l0[k] = comb_stft_bytes[k][7]
+                ? 7'd0
+                : comb_stft_bytes[k][6:0];
         end
+        for (int k = 0; k < 8; k = k + 1) begin
+            max_l1[k] = (max_l0[2*k] >= max_l0[2*k + 1])
+                ? max_l0[2*k]
+                : max_l0[2*k + 1];
+        end
+        for (int k = 0; k < 4; k = k + 1) begin
+            max_l2[k] = (max_l1[2*k] >= max_l1[2*k + 1])
+                ? max_l1[2*k]
+                : max_l1[2*k + 1];
+        end
+        for (int k = 0; k < 2; k = k + 1) begin
+            max_l3[k] = (max_l2[2*k] >= max_l2[2*k + 1])
+                ? max_l2[2*k]
+                : max_l2[2*k + 1];
+        end
+        comb_max_bin = (max_l3[0] >= max_l3[1]) ? max_l3[0] : max_l3[1];
+
         comb_stft_lo = {
             comb_stft_bytes[7],  comb_stft_bytes[6],
             comb_stft_bytes[5],  comb_stft_bytes[4],
@@ -176,12 +197,12 @@ module cmd_parser (
         end
 
         case (w_sub3)
-            2'd0:    comb_w_pcm = $signed({comb_b64_u48[39:32], comb_b64_u48[47:40]});
-            2'd1:    comb_w_pcm = $signed({comb_b64_u48[23:16], comb_b64_u48[31:24]});
-            default: comb_w_pcm = $signed({comb_b64_u48[7:0],   comb_b64_u48[15:8]});
+            2'd0:    comb_w_pcm = $signed({w_u48_q[39:32], w_u48_q[47:40]});
+            2'd1:    comb_w_pcm = $signed({w_u48_q[23:16], w_u48_q[31:24]});
+            default: comb_w_pcm = $signed({w_u48_q[7:0],   w_u48_q[15:8]});
         endcase
 
-        pcm_valid  = pushing_a || pushing_w;
+        pcm_valid  = pushing_a || (pushing_w && !w_load_grp);
         pcm_sample = pushing_a ? a_pcm_reg : comb_w_pcm;
     end
 
@@ -208,6 +229,8 @@ module cmd_parser (
             pushing_a        <= 1'b0;
             a_pcm_reg        <= 16'sd0;
             pushing_w        <= 1'b0;
+            w_load_grp       <= 1'b0;
+            w_u48_q          <= 48'd0;
             w_grp_off        <= 7'd2;
             w_end_off        <= 7'd2;
             w_sub3           <= 2'd0;
@@ -219,19 +242,25 @@ module cmd_parser (
             marquee_valid <= 1'b0;
             stft_valid    <= 1'b0;
 
-            // Advance PCM valid/ready stream into cw_stft_agc
+            // Advance registered PCM valid/ready stream into cw_stft_agc
             if (pushing_a && pcm_ready) begin
                 pushing_a <= 1'b0;
-            end else if (pushing_w && pcm_ready) begin
-                if (w_sub3 == 2'd2) begin
-                    if (w_grp_off + 7'd16 <= w_end_off) begin
-                        w_grp_off <= w_grp_off + 7'd8;
-                        w_sub3    <= 2'd0;
+            end else if (pushing_w) begin
+                if (w_load_grp) begin
+                    w_u48_q    <= comb_b64_u48;
+                    w_load_grp <= 1'b0;
+                end else if (pcm_ready) begin
+                    if (w_sub3 == 2'd2) begin
+                        if (w_grp_off + 7'd16 <= w_end_off) begin
+                            w_grp_off  <= w_grp_off + 7'd8;
+                            w_sub3     <= 2'd0;
+                            w_load_grp <= 1'b1;
+                        end else begin
+                            pushing_w <= 1'b0;
+                        end
                     end else begin
-                        pushing_w <= 1'b0;
+                        w_sub3 <= w_sub3 + 2'd1;
                     end
-                end else begin
-                    w_sub3 <= w_sub3 + 2'd1;
                 end
             end
 
@@ -406,10 +435,11 @@ module cmd_parser (
                             "W", "w": begin
                                 // "W <8*N Base64>" -> >= 10 bytes ("W " + 8)
                                 if (line_len >= 7'd10) begin
-                                    w_grp_off <= 7'd2;
-                                    w_end_off <= line_len;
-                                    w_sub3    <= 2'd0;
-                                    pushing_w <= 1'b1;
+                                    w_grp_off  <= 7'd2;
+                                    w_end_off  <= line_len;
+                                    w_sub3     <= 2'd0;
+                                    w_load_grp <= 1'b1;
+                                    pushing_w  <= 1'b1;
                                 end
                             end
 

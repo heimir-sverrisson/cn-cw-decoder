@@ -59,22 +59,26 @@ module log_ema_agc (
     endfunction
 
     // -----------------------------------------------------------------------
-    // 1. 3-Stage Pipelined 52-bit Unsigned Power -> Q8.8 dB Converter
+    // 1. 4-Stage Pipelined 52-bit Unsigned Power -> Q8.8 dB Converter
     // -----------------------------------------------------------------------
-    logic [57:0] comb_pwr_pad;
-    logic [5:0]  comb_msb;
-    logic [5:0]  comb_mant;
+    logic [5:0] comb_msb;
 
     always_comb begin
-        comb_pwr_pad = {pwr_val, 6'b000000};
-        comb_msb     = 6'd0;
+        comb_msb = 6'd0;
         for (int b = 0; b < 52; b = b + 1) begin
             if (pwr_val[b]) begin
                 comb_msb = 6'(b);
             end
         end
-        comb_mant = comb_pwr_pad[comb_msb +: 6];
     end
+
+    logic        log_v0;
+    logic        log_zero_s0;
+    logic [3:0]  log_bin_s0;
+    logic        log_last_s0;
+    logic [5:0]  msb_s0;
+    logic [57:0] pwr_pad_s0;
+    wire  [5:0]  mant_s0 = pwr_pad_s0[msb_s0 +: 6];
 
     logic        log_v1;
     logic        log_zero_s1;
@@ -90,7 +94,11 @@ module log_ema_agc (
 
     always_ff @(posedge clk) begin
         if (pwr_valid) begin
-            log2_q12_s1 <= {comb_msb, log2_lut(comb_mant)};
+            msb_s0     <= comb_msb;
+            pwr_pad_s0 <= {pwr_val, 6'b000000};
+        end
+        if (log_v0) begin
+            log2_q12_s1 <= {msb_s0, log2_lut(mant_s0)};
         end
         if (log_v1) begin
             db_prod_s2 <= {14'd0, log2_q12_s1} * 32'd12330;
@@ -147,7 +155,7 @@ module log_ema_agc (
     logic signed [31:0] scale_prod_q;
     logic [6:0]         running_peak;
 
-    assign busy = pwr_valid || log_v1 || log_v2
+    assign busy = pwr_valid || log_v0 || log_v1 || log_v2
                || (agc_state != AG_IDLE) || stft_valid;
 
     // Combinational helpers for EMA & linear [0..127] clamping
@@ -199,6 +207,10 @@ module log_ema_agc (
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            log_v0          <= 1'b0;
+            log_zero_s0     <= 1'b0;
+            log_bin_s0      <= 4'd0;
+            log_last_s0     <= 1'b0;
             log_v1          <= 1'b0;
             log_zero_s1     <= 1'b0;
             log_bin_s1      <= 4'd0;
@@ -225,6 +237,7 @@ module log_ema_agc (
                 sort_buf[p]   <= -16'sd15360;
             end
         end else if (soft_rst) begin
+            log_v0          <= 1'b0;
             log_v1          <= 1'b0;
             log_v2          <= 1'b0;
             agc_state       <= AG_IDLE;
@@ -235,10 +248,15 @@ module log_ema_agc (
         end else begin
             stft_valid  <= 1'b0;
 
-            log_v1      <= pwr_valid;
-            log_zero_s1 <= (pwr_val == 52'd0);
-            log_bin_s1  <= pwr_bin_idx;
-            log_last_s1 <= pwr_last_bin;
+            log_v0      <= pwr_valid;
+            log_zero_s0 <= (pwr_val == 52'd0);
+            log_bin_s0  <= pwr_bin_idx;
+            log_last_s0 <= pwr_last_bin;
+
+            log_v1      <= log_v0;
+            log_zero_s1 <= log_zero_s0;
+            log_bin_s1  <= log_bin_s0;
+            log_last_s1 <= log_last_s0;
 
             log_v2      <= log_v1;
             log_zero_s2 <= log_zero_s1;

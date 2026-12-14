@@ -20,9 +20,22 @@ module top (
     output logic       sim_tx_valid
 `endif
 );
-    // Synchronize active-low KEY[0] reset/clear pushbutton
-    logic [1:0] key0_sync;
+    // Use 25.0 MHz global system clock (40.0 ns period) on MAX 10 silicon for
+    // wide positive setup timing slack across all PVT corners (~5.5x real-time
+    // CW decoding throughput). Keep 1:1 clk_50 in RTL testbenches.
+`ifdef SIMULATION
+    wire clk_sys = clk_50;
+`else
+    logic clk_25_reg;
     always_ff @(posedge clk_50) begin
+        clk_25_reg <= ~clk_25_reg;
+    end
+    wire clk_sys = clk_25_reg;
+`endif
+
+    // Synchronize active-low KEY[0] reset/clear pushbutton into clk_sys
+    logic [1:0] key0_sync;
+    always_ff @(posedge clk_sys) begin
         key0_sync <= {key0_sync[0], key_n[0]};
     end
     wire rst_n = key0_sync[1];
@@ -35,7 +48,7 @@ module top (
     logic       tx_ready;
 
     jtag_uart_link u_link (
-        .clk          (clk_50),
+        .clk          (clk_sys),
         .rst_n        (rst_n),
         .rx_data      (rx_data),
         .rx_valid     (rx_valid),
@@ -91,7 +104,7 @@ module top (
     wire unused_inputs = &{
         1'b0,
         key_n[1],
-        sw,
+        sw[8:0],
         tcn_argmax_id,
         tcn_logit_valid,
         tcn_logit_ch,
@@ -100,7 +113,7 @@ module top (
     /* verilator lint_on UNUSEDSIGNAL */
 
     cmd_parser u_parser (
-        .clk             (clk_50),
+        .clk             (clk_sys),
         .rst_n           (rst_n),
         .rx_data         (rx_data),
         .rx_valid        (rx_valid),
@@ -126,7 +139,7 @@ module top (
     );
 
     cw_stft_agc u_stft_agc (
-        .clk             (clk_50),
+        .clk             (clk_sys),
         .rst_n           (rst_n),
         .soft_rst        (soft_rst),
         .pcm_in          (pcm_sample),
@@ -141,7 +154,7 @@ module top (
     );
 
     cw_tcn_core u_tcn_core (
-        .clk              (clk_50),
+        .clk              (clk_sys),
         .rst_n            (rst_n),
         .soft_rst         (soft_rst),
         .stft_vec_lo      (tcn_stft_lo),
@@ -158,7 +171,7 @@ module top (
     );
 
     hex_marquee u_marquee (
-        .clk         (clk_50),
+        .clk         (clk_sys),
         .rst_n       (rst_n),
         .clear_pulse (soft_rst),
         .char_in     (marquee_char),
@@ -173,14 +186,14 @@ module top (
 
     // Track most recent STFT peak level from either on-chip DSP or host STFT
     logic [6:0]  active_peak_level;
-    logic [24:0] hb_cnt;
+    logic [23:0] hb_cnt;
 
-    always_ff @(posedge clk_50 or negedge rst_n) begin
+    always_ff @(posedge clk_sys or negedge rst_n) begin
         if (!rst_n) begin
             active_peak_level <= 7'd0;
-            hb_cnt            <= 25'd0;
+            hb_cnt            <= 24'd0;
         end else begin
-            hb_cnt <= hb_cnt + 25'd1;
+            hb_cnt <= hb_cnt + 24'd1;
             if (soft_rst) begin
                 active_peak_level <= 7'd0;
             end else if (dsp_stft_valid) begin
@@ -192,16 +205,28 @@ module top (
     end
 
     always_comb begin
-        ledr[0] = (active_peak_level >= 7'd16) ? 1'b1 : hb_cnt[24];
-        ledr[1] = (active_peak_level >= 7'd26);
-        ledr[2] = (active_peak_level >= 7'd38);
-        ledr[3] = (active_peak_level >= 7'd50);
-        ledr[4] = (active_peak_level >= 7'd62);
-        ledr[5] = (active_peak_level >= 7'd74);
-        ledr[6] = (active_peak_level >= 7'd86);
-        ledr[7] = (active_peak_level >= 7'd98);
-        ledr[8] = (active_peak_level >= 7'd110);
-        ledr[9] = (active_peak_level >= 7'd120);
+        if (sw[9]) begin
+            // Diagnostic view when SW[9] is UP: live pipeline busy/ready flags
+            ledr = {
+                rx_ready,
+                dsp_busy,
+                tcn_busy,
+                pcm_valid,
+                pcm_ready,
+                hb_cnt[23:19]
+            };
+        end else begin
+            ledr[0] = (active_peak_level >= 7'd16) ? 1'b1 : hb_cnt[23];
+            ledr[1] = (active_peak_level >= 7'd26);
+            ledr[2] = (active_peak_level >= 7'd38);
+            ledr[3] = (active_peak_level >= 7'd50);
+            ledr[4] = (active_peak_level >= 7'd62);
+            ledr[5] = (active_peak_level >= 7'd74);
+            ledr[6] = (active_peak_level >= 7'd86);
+            ledr[7] = (active_peak_level >= 7'd98);
+            ledr[8] = (active_peak_level >= 7'd110);
+            ledr[9] = (active_peak_level >= 7'd120);
+        end
     end
 
 endmodule

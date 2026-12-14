@@ -42,16 +42,18 @@ module cw_tcn_core #(
         S_DW_REQ_LOAD   = 5'd9,
         S_DW_REQ_MUL    = 5'd10,
         S_DW_REQ_SHIFT  = 5'd11,
-        S_DN_BIAS_WAIT  = 5'd12,
-        S_DN_BIAS_LATCH = 5'd13,
-        S_DN_TAP_PREP   = 5'd14,
-        S_DN_MAC_WAIT   = 5'd15,
-        S_DN_MAC_PIPE   = 5'd16,
-        S_DN_MAC_ACC    = 5'd17,
-        S_DN_REQ_LOAD   = 5'd18,
-        S_DN_REQ_MUL    = 5'd19,
-        S_DN_REQ_SHIFT  = 5'd20,
-        S_LAYER_WB      = 5'd21
+        S_DW_REQ_CLAMP  = 5'd12,
+        S_DN_BIAS_WAIT  = 5'd13,
+        S_DN_BIAS_LATCH = 5'd14,
+        S_DN_TAP_PREP   = 5'd15,
+        S_DN_MAC_WAIT   = 5'd16,
+        S_DN_MAC_PIPE   = 5'd17,
+        S_DN_MAC_ACC    = 5'd18,
+        S_DN_REQ_LOAD   = 5'd19,
+        S_DN_REQ_MUL    = 5'd20,
+        S_DN_REQ_SHIFT  = 5'd21,
+        S_DN_REQ_CLAMP  = 5'd22,
+        S_LAYER_WB      = 5'd23
     } state_t;
 
     state_t state;
@@ -207,6 +209,7 @@ module cw_tcn_core #(
     logic signed [31:0] lane_prods_s32 [0:7];
     logic signed [31:0] dot8_sum;
     logic               req_mul_en;
+    logic               req_shift_en;
     logic [7:0]         quant_i8_out;
     logic signed [15:0] head_i16_out;
 
@@ -217,7 +220,8 @@ module cw_tcn_core #(
                 lane_prods_packed[16*g +: 16]
             });
         end
-        req_mul_en = (state == S_DW_REQ_MUL) || (state == S_DN_REQ_MUL);
+        req_mul_en   = (state == S_DW_REQ_MUL) || (state == S_DN_REQ_MUL);
+        req_shift_en = (state == S_DW_REQ_SHIFT) || (state == S_DN_REQ_SHIFT);
     end
 
     tcn_mac8_engine u_mac8 (
@@ -231,6 +235,7 @@ module cw_tcn_core #(
         .mult_in           (req_mult_q),
         .res_sample_in     (req_res_q),
         .res_mult_in       (d_res_mult),
+        .shift_en          (req_shift_en),
         .shift_in          (d_shift),
         .res_shift_in      (d_res_shift),
         .has_res_in        (!d_is_depthwise && d_has_res),
@@ -454,6 +459,10 @@ module cw_tcn_core #(
                 end
 
                 S_DW_REQ_SHIFT: begin
+                    state <= S_DW_REQ_CLAMP;
+                end
+
+                S_DW_REQ_CLAMP: begin
                     scratch_dst[sl_idx[2:0]][8*ln_idx[2:0] +: 8] <=
                         quant_i8_out;
                     if (ln_idx == 4'd7) begin
@@ -529,6 +538,10 @@ module cw_tcn_core #(
                 end
 
                 S_DN_REQ_SHIFT: begin
+                    state <= S_DN_REQ_CLAMP;
+                end
+
+                S_DN_REQ_CLAMP: begin
                     if (d_is_head) begin
                         head_logit_valid <= 1'b1;
                         head_logit_ch    <= co_idx[5:0];
