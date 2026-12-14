@@ -31,8 +31,8 @@ BANNER_PREFIXES: Final[tuple[str, ...]] = (
     "nios2-terminal:",
 )
 PCM_BLOCK_SAMPLES: Final[int] = 24
-FAST_PCM_SYNC_BLOCKS: Final[int] = 64
-FAST_STFT_SYNC_FRAMES: Final[int] = 110
+FAST_PCM_SYNC_BLOCKS: Final[int] = 12
+FAST_STFT_SYNC_FRAMES: Final[int] = 22
 DEFAULT_TAIL_SECONDS: Final[float] = 1.0
 
 
@@ -281,7 +281,7 @@ class De10HostClient:
     def __init__(
         self,
         transport: LineTransport,
-        timeout_s: float = 5.0,
+        timeout_s: float = 15.0,
     ) -> None:
         self._tr: LineTransport = transport
         self._timeout_s: float = timeout_s
