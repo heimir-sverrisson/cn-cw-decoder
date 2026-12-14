@@ -43,6 +43,7 @@ module tb_phase_f2;
 
     task automatic send_line(input string s);
         int idx;
+        int wait_cyc;
         begin
             for (idx = 0; idx < s.len(); idx = idx + 1) begin
                 @(posedge clk_50);
@@ -56,7 +57,17 @@ module tb_phase_f2;
             sim_rx_valid <= 1'b1;
             @(posedge clk_50);
             sim_rx_valid <= 1'b0;
-            repeat (30) @(posedge clk_50);
+
+            // Wait until newline-terminated response arrives (up to 60k cyc)
+            wait_cyc = 0;
+            while (wait_cyc < 60000) begin
+                @(posedge clk_50);
+                wait_cyc = wait_cyc + 1;
+                if (sim_tx_valid && sim_tx_data == 8'h0A) begin
+                    wait_cyc = 60000;
+                end
+            end
+            repeat (4) @(posedge clk_50);
         end
     endtask
 

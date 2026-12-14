@@ -3,9 +3,10 @@ module jtag_uart_link (
     input  logic       clk,
     input  logic       rst_n,
 
-    // Byte stream received from Host PC -> FPGA
+    // Byte stream received from Host PC -> FPGA (with backpressure)
     output logic [7:0] rx_data,
     output logic       rx_valid,
+    input  logic       rx_ready,
 
     // Byte stream transmitted from FPGA -> Host PC
     input  logic [7:0] tx_data,
@@ -27,7 +28,7 @@ module jtag_uart_link (
     assign tx_ready     = 1'b1;
     assign sim_tx_data  = tx_data;
     assign sim_tx_valid = tx_valid;
-    wire _unused_sim = &{1'b0, clk, rst_n};
+    wire _unused_sim = &{1'b0, clk, rst_n, rx_ready};
 `else
     logic        av_chipselect;
     logic        av_address;
@@ -125,7 +126,7 @@ module jtag_uart_link (
                         av_address    <= 1'b1;
                         av_read_n     <= 1'b0;
                         state         <= ST_CHECK_WSPC;
-                    end else if (poll_div == 8'd31) begin
+                    end else if (rx_ready && poll_div == 8'd31) begin
                         av_chipselect <= 1'b1;
                         av_address    <= 1'b0;
                         av_read_n     <= 1'b0;
@@ -164,10 +165,14 @@ module jtag_uart_link (
                                 tx_drop_timer <= 16'd0;
                                 pop_tx        <= 1'b1;
                             end
-                            av_chipselect <= 1'b1;
-                            av_address    <= 1'b0;
-                            av_read_n     <= 1'b0;
-                            state         <= ST_POLL_RX;
+                            if (rx_ready) begin
+                                av_chipselect <= 1'b1;
+                                av_address    <= 1'b0;
+                                av_read_n     <= 1'b0;
+                                state         <= ST_POLL_RX;
+                            end else begin
+                                state <= ST_IDLE_GAP;
+                            end
                         end
                     end
                 end

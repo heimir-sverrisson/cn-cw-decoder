@@ -1,15 +1,21 @@
-PROJECT := top
-SOF     := output_files/$(PROJECT).sof
-POF     := output_files/$(PROJECT).pof
+PROJECT  := top
+SOF      := output_files/$(PROJECT).sof
+POF      := output_files/$(PROJECT).pof
 JTAG_QIP := ip/jtag_uart/synthesis/jtag_uart.qip
-RTL_SRCS := rtl/jtag_uart_link.sv rtl/hex_marquee.sv rtl/cmd_parser.sv top.sv
+
+TCN_SRCS := rtl/tcn_roms.sv rtl/tcn_fifo_arena.sv rtl/tcn_mac8_engine.sv \
+            rtl/ctc_greedy_decoder.sv rtl/cw_tcn_core.sv
+RTL_SRCS := rtl/jtag_uart_link.sv rtl/hex_marquee.sv rtl/cmd_parser.sv \
+            $(TCN_SRCS) top.sv
+ROM_HEXS := rom/weights_bank0_64b.hex rom/weights_bank1_64b.hex \
+            rom/bias_i32.hex rom/mult_i16.hex rom/layer_desc.hex
 
 QUARTUS_BIN := $(dir $(shell command -v quartus_sh 2>/dev/null))
-SOPC_BIN    := $(QUARTUS_BIN)../sopc_builder/bin
-QSYS_SCRIPT := $(if $(shell command -v qsys-script 2>/dev/null),qsys-script,$(SOPC_BIN)/qsys-script)
-QSYS_GEN    := $(if $(shell command -v qsys-generate 2>/dev/null),qsys-generate,$(SOPC_BIN)/qsys-generate)
+QSYS_DIR    := $(if $(wildcard $(QUARTUS_BIN)../../qsys/bin/qsys-script),$(QUARTUS_BIN)../../qsys/bin,$(QUARTUS_BIN)../sopc_builder/bin)
+QSYS_SCRIPT := $(if $(shell command -v qsys-script 2>/dev/null),qsys-script,$(QSYS_DIR)/qsys-script)
+QSYS_GEN    := $(if $(shell command -v qsys-generate 2>/dev/null),qsys-generate,$(QSYS_DIR)/qsys-generate)
 
-.PHONY: all ip project build program flash sim lint clean
+.PHONY: all ip project build program flash sim sim-f2 sim-f3 lint clean
 
 all: build
 
@@ -24,10 +30,11 @@ project: $(PROJECT).qpf
 
 $(PROJECT).qpf: project.tcl $(JTAG_QIP)
 	quartus_sh -t project.tcl
+	touch $(PROJECT).qpf
 
 build: $(SOF)
 
-$(SOF): $(PROJECT).qpf $(RTL_SRCS) top.sdc
+$(SOF): $(PROJECT).qpf $(RTL_SRCS) $(ROM_HEXS) top.sdc
 	quartus_sh --flow compile $(PROJECT)
 
 program: $(SOF)
@@ -36,13 +43,22 @@ program: $(SOF)
 flash: $(POF)
 	quartus_pgm -m jtag -o "pv;$(POF)@1"
 
-sim: $(RTL_SRCS) tb/tb_phase_f2.sv
+sim: sim-f2 sim-f3
+
+sim-f2: $(RTL_SRCS) $(ROM_HEXS) tb/tb_phase_f2.sv
 	mkdir -p sim_out
 	iverilog -g2012 -DSIMULATION -o sim_out/tb_f2.vvp $(RTL_SRCS) tb/tb_phase_f2.sv
 	vvp sim_out/tb_f2.vvp
+
+sim-f3: $(TCN_SRCS) $(ROM_HEXS) tb/tb_phase_f3.sv
+	mkdir -p sim_out
+	verilator --binary -Wall -Wno-DECLFILENAME -Wno-TIMESCALEMOD \
+		--top-module tb_phase_f3 $(TCN_SRCS) tb/tb_phase_f3.sv \
+		-o tb_f3_sim --Mdir sim_out/vf3
+	./sim_out/vf3/tb_f3_sim
 
 lint: $(RTL_SRCS)
 	verilator --lint-only -Wall -DSIMULATION --top-module top $(RTL_SRCS)
 
 clean:
-	rm -rf db incremental_db output_files sim_out ip/jtag_uart ip/jtag_uart.qsys $(PROJECT).qpf $(PROJECT).qsf *.rpt *.chg
+	rm -rf db incremental_db output_files sim_out ip/jtag_uart ip/jtag_uart.qsys ip/*.sopcinfo $(PROJECT).qpf $(PROJECT).qsf *.rpt *.chg

@@ -1,4 +1,4 @@
-// DE10-Lite Top-Level Shell (Phase F2: JTAG-UART, 7-Seg Marquee, LED S-Meter).
+// DE10-Lite Top-Level CW Decoder (Phase F3: JTAG-UART + 8-Lane INT8 TCN + CTC).
 module top (
     input  logic       clk_50,
     input  logic [1:0] key_n,
@@ -28,6 +28,7 @@ module top (
 
     logic [7:0] rx_data;
     logic       rx_valid;
+    logic       rx_ready;
     logic [7:0] tx_data;
     logic       tx_valid;
     logic       tx_ready;
@@ -37,6 +38,7 @@ module top (
         .rst_n        (rst_n),
         .rx_data      (rx_data),
         .rx_valid     (rx_valid),
+        .rx_ready     (rx_ready),
         .tx_data      (tx_data),
         .tx_valid     (tx_valid),
         .tx_ready     (tx_ready)
@@ -49,29 +51,52 @@ module top (
 `endif
     );
 
-    logic        soft_rst;
-    logic [7:0]  marquee_char;
-    logic        marquee_valid;
+    logic               soft_rst;
+    logic [7:0]         marquee_char;
+    logic               marquee_valid;
+    logic [63:0]        stft_vec_lo;
+    logic [63:0]        stft_vec_hi;
+    logic               stft_valid;
+    logic [6:0]         stft_peak_level;
+
+    logic               tcn_busy;
+    logic               tcn_frame_done;
+    logic [5:0]         tcn_argmax_id;
+    logic [7:0]         tcn_char_out;
+    logic               tcn_char_valid;
+    logic               tcn_logit_valid;
+    logic [5:0]         tcn_logit_ch;
+    logic signed [15:0] tcn_logit_val;
+
     /* verilator lint_off UNUSEDSIGNAL */
-    logic [63:0] stft_vec_lo;
-    logic [63:0] stft_vec_hi;
-    logic        stft_valid;
     logic [15:0] pcm_sample;
     logic        pcm_valid;
-    wire         unused_inputs = &{1'b0, key_n[1], sw};
+    wire         unused_inputs = &{
+        1'b0,
+        key_n[1],
+        sw,
+        pcm_sample,
+        pcm_valid,
+        tcn_busy,
+        tcn_argmax_id,
+        tcn_logit_valid,
+        tcn_logit_ch,
+        tcn_logit_val
+    };
     /* verilator lint_on UNUSEDSIGNAL */
-    logic [6:0]  stft_peak_level;
 
     cmd_parser u_parser (
         .clk             (clk_50),
         .rst_n           (rst_n),
         .rx_data         (rx_data),
         .rx_valid        (rx_valid),
+        .rx_ready        (rx_ready),
         .tx_data         (tx_data),
         .tx_valid        (tx_valid),
         .tx_ready        (tx_ready),
-        .dec_char_in     (8'd0),
-        .dec_char_valid  (1'b0),
+        .tcn_frame_done  (tcn_frame_done),
+        .dec_char_in     (tcn_char_out),
+        .dec_char_valid  (tcn_char_valid),
         .soft_rst        (soft_rst),
         .marquee_char    (marquee_char),
         .marquee_valid   (marquee_valid),
@@ -81,6 +106,23 @@ module top (
         .stft_peak_level (stft_peak_level),
         .pcm_sample      (pcm_sample),
         .pcm_valid       (pcm_valid)
+    );
+
+    cw_tcn_core u_tcn_core (
+        .clk              (clk_50),
+        .rst_n            (rst_n),
+        .soft_rst         (soft_rst),
+        .stft_vec_lo      (stft_vec_lo),
+        .stft_vec_hi      (stft_vec_hi),
+        .stft_valid       (stft_valid),
+        .busy             (tcn_busy),
+        .frame_done       (tcn_frame_done),
+        .argmax_id        (tcn_argmax_id),
+        .char_out         (tcn_char_out),
+        .char_valid       (tcn_char_valid),
+        .head_logit_valid (tcn_logit_valid),
+        .head_logit_ch    (tcn_logit_ch),
+        .head_logit_val   (tcn_logit_val)
     );
 
     hex_marquee u_marquee (

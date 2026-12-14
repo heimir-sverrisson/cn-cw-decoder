@@ -1,24 +1,29 @@
-// Ctrl-D-safe ASCII command parser for JTAG-UART bring-up and streaming.
+// Ctrl-D-safe ASCII command parser for JTAG-UART bring-up and CW TCN streaming.
 // Commands:
-//   "P\n"                  -> replies "OK DE10 CW\n"
-//   "R\n"                  -> pulses soft_rst, replies "OK RST\n"
-//   "M <text>\n"           -> pushes <text> to marquee, replies "> <text>\n"
-//   "F <32 hex chars>\n"   -> emits 16x int8 STFT frame + peak, "F_OK <XX>\n"
-//   "A <4 hex chars>\n"    -> emits 1x int16 PCM sample
+//   "P\n"                -> replies "OK DE10 CW\n"
+//   "R\n"                -> pulses soft_rst, replies "OK RST\n"
+//   "M <text>\n"         -> pushes <text> to marquee, replies "> <text>\n"
+//   "F <32 hex chars>\n" -> feeds 16x int8 STFT frame into cw_tcn_core and,
+//                           upon tcn_frame_done, replies either:
+//                             "F_OK <PK>\n"          (no new CTC character)
+//                             "F_OK <PK> <HH> <C>\n" (decoded character <C>)
+//   "A <4 hex chars>\n"  -> emits 1x int16 PCM sample
 module cmd_parser (
     input  logic        clk,
     input  logic        rst_n,
 
-    // Incoming JTAG-UART RX byte stream
+    // Incoming JTAG-UART RX byte stream (with backpressure while TCN busy)
     input  logic [7:0]  rx_data,
     input  logic        rx_valid,
+    output logic        rx_ready,
 
     // Outgoing JTAG-UART TX byte stream
     output logic [7:0]  tx_data,
     output logic        tx_valid,
     input  logic        tx_ready,
 
-    // Downstream character stream (from TCN/CTC in Phase F3 or 'M' command)
+    // Downstream character & frame completion stream from cw_tcn_core
+    input  logic        tcn_frame_done,
     input  logic [7:0]  dec_char_in,
     input  logic        dec_char_valid,
 
@@ -42,9 +47,17 @@ module cmd_parser (
     logic [6:0] resp_idx;
     logic       sending_resp;
 
-    // Single-byte queue for asynchronous decoded CTC characters
+    // Pending "F <32hex>" acknowledgment waiting for cw_tcn_core completion
+    logic       pending_f_ack;
+    logic [6:0] pending_f_peak;
+
+    // Fallback single-char queue for autonomous PCM/ADC mode (Phases F4/F5)
     logic [7:0] pending_dec_char;
     logic       has_pending_dec;
+
+    // Pause draining JTAG-UART RX FIFO while TCN is processing a frame or TX
+    // response buffer is still draining so pipelined host bursts never collide.
+    assign rx_ready = !pending_f_ack && !sending_resp;
 
     function automatic logic [3:0] hex_nibble(input logic [7:0] ch);
         if (ch >= "0" && ch <= "9")
@@ -114,6 +127,8 @@ module cmd_parser (
             resp_len         <= 7'd0;
             resp_idx         <= 7'd0;
             sending_resp     <= 1'b0;
+            pending_f_ack    <= 1'b0;
+            pending_f_peak   <= 7'd0;
             tx_data          <= 8'd0;
             tx_valid         <= 1'b0;
             soft_rst         <= 1'b0;
@@ -137,11 +152,10 @@ module cmd_parser (
             stft_valid    <= 1'b0;
             pcm_valid     <= 1'b0;
 
+            // Scroll newly decoded CW characters onto 7-seg marquee
             if (dec_char_valid) begin
-                pending_dec_char <= dec_char_in;
-                has_pending_dec  <= 1'b1;
-                marquee_char     <= dec_char_in;
-                marquee_valid    <= 1'b1;
+                marquee_char  <= dec_char_in;
+                marquee_valid <= 1'b1;
             end else if (pushing_m) begin
                 if (m_idx < m_end) begin
                     marquee_char  <= line_buf[m_idx];
@@ -152,7 +166,40 @@ module cmd_parser (
                 end
             end
 
-            // Drain response buffer or decoded character to JTAG-UART TX
+            // Complete pending "F <32hex>" request when cw_tcn_core finishes
+            if (tcn_frame_done) begin
+                if (pending_f_ack) begin
+                    pending_f_ack <= 1'b0;
+                    resp_buf[0]   <= "F";
+                    resp_buf[1]   <= "_";
+                    resp_buf[2]   <= "O";
+                    resp_buf[3]   <= "K";
+                    resp_buf[4]   <= " ";
+                    resp_buf[5]   <= nibble_to_hex(
+                        {1'b0, pending_f_peak[6:4]}
+                    );
+                    resp_buf[6]   <= nibble_to_hex(pending_f_peak[3:0]);
+                    if (dec_char_valid) begin
+                        resp_buf[7]  <= " ";
+                        resp_buf[8]  <= nibble_to_hex(dec_char_in[7:4]);
+                        resp_buf[9]  <= nibble_to_hex(dec_char_in[3:0]);
+                        resp_buf[10] <= " ";
+                        resp_buf[11] <= dec_char_in;
+                        resp_buf[12] <= 8'h0A;
+                        resp_len     <= 7'd13;
+                    end else begin
+                        resp_buf[7]  <= 8'h0A;
+                        resp_len     <= 7'd8;
+                    end
+                    resp_idx     <= 7'd0;
+                    sending_resp <= 1'b1;
+                end else if (dec_char_valid) begin
+                    pending_dec_char <= dec_char_in;
+                    has_pending_dec  <= 1'b1;
+                end
+            end
+
+            // Drain response buffer or autonomous "D <HH> <C>\n" line to TX
             if (sending_resp) begin
                 if (tx_ready) begin
                     tx_data  <= resp_buf[resp_idx[5:0]];
@@ -163,9 +210,17 @@ module cmd_parser (
                         resp_idx <= resp_idx + 7'd1;
                     end
                 end
-            end else if (has_pending_dec && tx_ready) begin
-                tx_data         <= pending_dec_char;
-                tx_valid        <= 1'b1;
+            end else if (has_pending_dec && !tcn_frame_done) begin
+                resp_buf[0]     <= "D";
+                resp_buf[1]     <= " ";
+                resp_buf[2]     <= nibble_to_hex(pending_dec_char[7:4]);
+                resp_buf[3]     <= nibble_to_hex(pending_dec_char[3:0]);
+                resp_buf[4]     <= " ";
+                resp_buf[5]     <= pending_dec_char;
+                resp_buf[6]     <= 8'h0A;
+                resp_len        <= 7'd7;
+                resp_idx        <= 7'd0;
+                sending_resp    <= 1'b1;
                 has_pending_dec <= 1'b0;
             end
 
@@ -192,18 +247,20 @@ module cmd_parser (
                             end
 
                             "R", "r": begin
-                                soft_rst      <= 1'b1;
+                                soft_rst        <= 1'b1;
+                                pending_f_ack   <= 1'b0;
+                                has_pending_dec <= 1'b0;
                                 stft_peak_level <= 7'd0;
-                                resp_buf[0]   <= "O";
-                                resp_buf[1]   <= "K";
-                                resp_buf[2]   <= " ";
-                                resp_buf[3]   <= "R";
-                                resp_buf[4]   <= "S";
-                                resp_buf[5]   <= "T";
-                                resp_buf[6]   <= 8'h0A;
-                                resp_len      <= 7'd7;
-                                resp_idx      <= 7'd0;
-                                sending_resp  <= 1'b1;
+                                resp_buf[0]     <= "O";
+                                resp_buf[1]     <= "K";
+                                resp_buf[2]     <= " ";
+                                resp_buf[3]     <= "R";
+                                resp_buf[4]     <= "S";
+                                resp_buf[5]     <= "T";
+                                resp_buf[6]     <= 8'h0A;
+                                resp_len        <= 7'd7;
+                                resp_idx        <= 7'd0;
+                                sending_resp    <= 1'b1;
                             end
 
                             "M", "m": begin
@@ -235,22 +292,8 @@ module cmd_parser (
                                     stft_vec_hi     <= comb_stft_hi;
                                     stft_valid      <= 1'b1;
                                     stft_peak_level <= comb_max_bin;
-
-                                    resp_buf[0]  <= "F";
-                                    resp_buf[1]  <= "_";
-                                    resp_buf[2]  <= "O";
-                                    resp_buf[3]  <= "K";
-                                    resp_buf[4]  <= " ";
-                                    resp_buf[5]  <= nibble_to_hex(
-                                        {1'b0, comb_max_bin[6:4]}
-                                    );
-                                    resp_buf[6]  <= nibble_to_hex(
-                                        comb_max_bin[3:0]
-                                    );
-                                    resp_buf[7]  <= 8'h0A;
-                                    resp_len     <= 7'd8;
-                                    resp_idx     <= 7'd0;
-                                    sending_resp <= 1'b1;
+                                    pending_f_ack   <= 1'b1;
+                                    pending_f_peak  <= comb_max_bin;
                                 end
                             end
 

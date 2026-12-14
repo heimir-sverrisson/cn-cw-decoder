@@ -10,21 +10,32 @@ import pytest
 
 from de10_host import (
     De10HostClient,
+    extract_wav_stft_int8,
     find_jtag_terminal_binary,
     format_stft_frame_cmd,
     load_packed_stft_hex,
+    parse_decoded_char_from_reply,
 )
+from morse_generator import MorseCodeGenerator
 from pack_de10_roms import pack_8x_i8_to_u64
 
 
 class FakeJtagTransport:
-    """In-memory mock of DE10-Lite Phase F2 cmd_parser responses."""
+    """In-memory mock of DE10-Lite Phase F3 cmd_parser + TCN responses."""
 
-    def __init__(self, drop_replies: bool = False) -> None:
+    def __init__(
+        self,
+        drop_replies: bool = False,
+        scheduled_chars: dict[int, str] | None = None,
+    ) -> None:
         self.sent_lines: list[str] = []
         self.replies: list[str] = []
         self.closed: bool = False
         self._drop: bool = drop_replies
+        self._scheduled: dict[int, str] = (
+            dict(scheduled_chars) if scheduled_chars is not None else {}
+        )
+        self._frame_idx: int = 0
 
     def write_line(self, line: str) -> None:
         """Record command and enqueue realistic FPGA response."""
@@ -35,13 +46,19 @@ class FakeJtagTransport:
         if cmd.upper() == "P":
             self.replies.append("OK DE10 CW")
         elif cmd.upper() == "R":
+            self._frame_idx = 0
             self.replies.append("OK RST")
         elif cmd.upper().startswith("M "):
             self.replies.append(f"> {cmd[2:]}")
         elif cmd.upper().startswith("F ") and len(cmd) == 34:
             bins = [int(cmd[2 + 2 * i : 4 + 2 * i], 16) for i in range(16)]
             peak = max(b for b in bins if b < 128)
-            self.replies.append(f"F_OK {peak:02X}")
+            if self._frame_idx in self._scheduled:
+                ch = self._scheduled[self._frame_idx]
+                self.replies.append(f"F_OK {peak:02X} {ord(ch):02X} {ch}")
+            else:
+                self.replies.append(f"F_OK {peak:02X}")
+            self._frame_idx += 1
         else:
             self.replies.append("ERR")
 
@@ -83,10 +100,23 @@ def test_stft_hex_formatting_and_packed_hex_loader(tmp_path: Path) -> None:
         load_packed_stft_hex(tmp_path / "missing.hex")
 
 
-def test_host_client_ping_reset_marquee_and_stft_stream() -> None:
-    """Verify De10HostClient protocol exchange without real USB hardware."""
-    fake = FakeJtagTransport()
+def test_parse_decoded_char_from_reply() -> None:
+    """Verify whitespace-safe hex character parsing from F_OK and D lines."""
+    assert parse_decoded_char_from_reply("F_OK 7F") == ""
+    assert parse_decoded_char_from_reply("F_OK 7F 43 C") == "C"
+    # Even if trailing space was trimmed by terminal pipe, hex '20' -> ' '
+    assert parse_decoded_char_from_reply("F_OK 05 20") == " "
+    assert parse_decoded_char_from_reply("D 51 Q") == "Q"
+    assert parse_decoded_char_from_reply("D ZZ ?") == ""
+    assert parse_decoded_char_from_reply("OK DE10 CW") == ""
+
+
+def test_host_client_ping_reset_marquee_and_pipelined_decode() -> None:
+    """Verify De10HostClient protocol and pipelined CTC decoding."""
+    scheduled = {1: "C", 4: "Q", 7: " ", 9: "K"}
+    fake = FakeJtagTransport(scheduled_chars=scheduled)
     sleeps: list[float] = []
+    live_chars: list[str] = []
 
     with De10HostClient(fake) as client:
         assert client.ping() == "OK DE10 CW"
@@ -103,16 +133,16 @@ def test_host_client_ping_reset_marquee_and_stft_stream() -> None:
         assert ticker == ["> 7", "> 3"]
         assert len(sleeps) == 2
 
-        frames = np.zeros((3, 16), dtype=np.int8)
-        frames[0, 4] = 32
-        frames[1, 4] = 127
-        frames[2, 4] = 10
-        stft_acks = client.stream_stft_frames(
+        frames = np.zeros((12, 16), dtype=np.int8)
+        frames[:, 4] = 90
+        decoded = client.decode_stft_frames(
             frames,
-            frame_delay_s=0.008,
+            fast=True,
+            on_char=live_chars.append,
             sleep_fn=sleeps.append,
         )
-        assert stft_acks == ["F_OK 20", "F_OK 7F", "F_OK 0A"]
+        assert decoded == "CQ K"
+        assert "".join(live_chars) == "CQ K"
 
         with pytest.raises(ValueError, match="Expected STFT array"):
             client.stream_stft_frames(np.zeros((2, 8), dtype=np.int8))
@@ -127,6 +157,37 @@ def test_host_client_ping_reset_marquee_and_stft_stream() -> None:
         client_timeout.reset_board()
 
 
+def test_extract_wav_stft_int8_on_wav_gz(tmp_path: Path) -> None:
+    """Verify causal 16-bin INT8 STFT extraction from an 8 kHz .wav.gz file."""
+    wav_gz = tmp_path / "test_cw.wav.gz"
+    gen = MorseCodeGenerator(
+        wpm=20.0,
+        tone_hz=700.0,
+        sample_rate=8000,
+        speaker_enabled=False,
+    )
+    gen.transmit_text("CQ", output_file=wav_gz)
+
+    stft_i8 = extract_wav_stft_int8(wav_gz, tail_s=0.25)
+    assert stft_i8.ndim == 2
+    assert stft_i8.shape[1] == 16
+    assert stft_i8.dtype == np.int8
+    assert int(np.min(stft_i8)) >= 0
+    assert int(np.max(stft_i8)) <= 127
+    assert int(np.max(stft_i8)) > 64
+
+    bad_wav = tmp_path / "bad_rate.wav.gz"
+    gen_16k = MorseCodeGenerator(
+        wpm=20.0,
+        tone_hz=700.0,
+        sample_rate=16000,
+        speaker_enabled=False,
+    )
+    gen_16k.transmit_text("E", output_file=bad_wav)
+    with pytest.raises(ValueError, match="8000 Hz"):
+        extract_wav_stft_int8(bad_wav)
+
+
 def test_find_jtag_terminal_binary_discovery(tmp_path: Path) -> None:
     """Verify JTAG terminal binary lookup via explicit path and quartus_sh."""
     fake_bin = tmp_path / "juart-terminal"
@@ -136,7 +197,7 @@ def test_find_jtag_terminal_binary_discovery(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         find_jtag_terminal_binary(str(tmp_path / "nope"))
 
-    qroot = tmp_path / "intelFPGA_lite" / "24.1" / "quartus"
+    qroot = tmp_path / "intelFPGA_lite" / "23.1std" / "quartus"
     qbin = qroot / "bin"
     sopc = qroot / "sopc_builder" / "bin"
     qbin.mkdir(parents=True)

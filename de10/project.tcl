@@ -13,6 +13,11 @@ set_global_assignment -name QIP_FILE ip/jtag_uart/synthesis/jtag_uart.qip
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/jtag_uart_link.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/hex_marquee.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/cmd_parser.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/tcn_roms.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/tcn_fifo_arena.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/tcn_mac8_engine.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/ctc_greedy_decoder.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cw_tcn_core.sv
 set_global_assignment -name SYSTEMVERILOG_FILE top.sv
 set_global_assignment -name SDC_FILE top.sdc
 
