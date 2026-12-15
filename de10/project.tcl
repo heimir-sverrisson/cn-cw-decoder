@@ -15,6 +15,8 @@ set_instance_assignment -name GLOBAL_SIGNAL "GLOBAL CLOCK" -to clk_25_reg
 set_global_assignment -name QIP_FILE ip/jtag_uart/synthesis/jtag_uart.qip
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/jtag_uart_link.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/hex_marquee.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/vga_font_8x16.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/vga_cw_console.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/cmd_parser.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/rfft256_hann.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/log_ema_agc.sv
@@ -88,6 +90,25 @@ for {set b 0} {$b < 8} {incr b} {
     set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to hex3[$b]
     set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to hex4[$b]
     set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to hex5[$b]
+}
+
+# VGA 640x480 @ 60 Hz 4:4:4 DAC Output
+set_location_assignment PIN_N3  -to vga_hs
+set_location_assignment PIN_N1  -to vga_vs
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to vga_hs
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to vga_vs
+
+set vga_r_pins {PIN_AA1 PIN_V1 PIN_Y2 PIN_Y1}
+set vga_g_pins {PIN_W1  PIN_T2 PIN_R2 PIN_R1}
+set vga_b_pins {PIN_P1  PIN_T1 PIN_P4 PIN_N2}
+
+for {set c 0} {$c < 4} {incr c} {
+    set_location_assignment [lindex $vga_r_pins $c] -to vga_r[$c]
+    set_location_assignment [lindex $vga_g_pins $c] -to vga_g[$c]
+    set_location_assignment [lindex $vga_b_pins $c] -to vga_b[$c]
+    set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to vga_r[$c]
+    set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to vga_g[$c]
+    set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to vga_b[$c]
 }
 
 project_close

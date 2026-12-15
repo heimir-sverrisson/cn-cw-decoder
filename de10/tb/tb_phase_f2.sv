@@ -6,6 +6,8 @@ module tb_phase_f2;
     logic [9:0] sw     = 10'd0;
     logic [9:0] ledr;
     logic [7:0] hex0, hex1, hex2, hex3, hex4, hex5;
+    logic       vga_hs, vga_vs;
+    logic [3:0] vga_r, vga_g, vga_b;
 
     logic [7:0] sim_rx_data  = 8'd0;
     logic       sim_rx_valid = 1'b0;
@@ -25,6 +27,11 @@ module tb_phase_f2;
         .hex3         (hex3),
         .hex4         (hex4),
         .hex5         (hex5),
+        .vga_hs       (vga_hs),
+        .vga_vs       (vga_vs),
+        .vga_r        (vga_r),
+        .vga_g        (vga_g),
+        .vga_b        (vga_b),
         .sim_rx_data  (sim_rx_data),
         .sim_rx_valid (sim_rx_valid),
         .sim_tx_data  (sim_tx_data),

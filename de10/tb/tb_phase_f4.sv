@@ -46,6 +46,8 @@ module tb_phase_f4;
     logic [9:0]         top_ledr;
     logic [7:0]         top_hex0, top_hex1, top_hex2;
     logic [7:0]         top_hex3, top_hex4, top_hex5;
+    logic               top_vga_hs, top_vga_vs;
+    logic [3:0]         top_vga_r, top_vga_g, top_vga_b;
     logic [7:0]         sim_rx_data;
     logic               sim_rx_valid;
     logic [7:0]         sim_tx_data;
@@ -61,7 +63,9 @@ module tb_phase_f4;
         tcn_logit_val,
         top_ledr,
         top_hex0, top_hex1, top_hex2,
-        top_hex3, top_hex4, top_hex5
+        top_hex3, top_hex4, top_hex5,
+        top_vga_hs, top_vga_vs,
+        top_vga_r, top_vga_g, top_vga_b
     };
     /* verilator lint_on UNUSEDSIGNAL */
 
@@ -110,6 +114,11 @@ module tb_phase_f4;
         .hex3         (top_hex3),
         .hex4         (top_hex4),
         .hex5         (top_hex5),
+        .vga_hs       (top_vga_hs),
+        .vga_vs       (top_vga_vs),
+        .vga_r        (top_vga_r),
+        .vga_g        (top_vga_g),
+        .vga_b        (top_vga_b),
         .sim_rx_data  (sim_rx_data),
         .sim_rx_valid (sim_rx_valid),
         .sim_tx_data  (sim_tx_data),

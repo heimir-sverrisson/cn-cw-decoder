@@ -10,7 +10,12 @@ module top (
     output logic [7:0] hex2,
     output logic [7:0] hex3,
     output logic [7:0] hex4,
-    output logic [7:0] hex5
+    output logic [7:0] hex5,
+    output logic       vga_hs,
+    output logic       vga_vs,
+    output logic [3:0] vga_r,
+    output logic [3:0] vga_g,
+    output logic [3:0] vga_b
 
 `ifdef SIMULATION
     ,
@@ -107,7 +112,7 @@ module top (
     wire unused_inputs = &{
         1'b0,
         key_n[1],
-        sw[7:0],
+        sw[7:2],
         tcn_argmax_id,
         tcn_logit_valid,
         tcn_logit_ch,
@@ -191,6 +196,25 @@ module top (
     // Track most recent STFT peak level from either on-chip DSP or host STFT
     logic [6:0]  active_peak_level;
     logic [23:0] hb_cnt;
+
+    vga_cw_console u_vga (
+        .clk         (clk_sys),
+        .rst_n       (rst_n),
+        .clear_pulse (soft_rst),
+        .amber_theme (sw[1]),
+        .adc_sel     (sw[0]),
+        .stft_vec_lo (tcn_stft_lo),
+        .stft_vec_hi (tcn_stft_hi),
+        .stft_valid  (tcn_stft_valid),
+        .peak_level  (active_peak_level),
+        .char_in     (marquee_char),
+        .char_valid  (marquee_valid),
+        .vga_hs      (vga_hs),
+        .vga_vs      (vga_vs),
+        .vga_r       (vga_r),
+        .vga_g       (vga_g),
+        .vga_b       (vga_b)
+    );
 
     always_ff @(posedge clk_sys or negedge rst_n) begin
         if (!rst_n) begin
