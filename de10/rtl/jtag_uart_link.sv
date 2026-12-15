@@ -11,7 +11,10 @@ module jtag_uart_link (
     // Byte stream transmitted from FPGA -> Host PC
     input  logic [7:0] tx_data,
     input  logic       tx_valid,
-    output logic       tx_ready
+    output logic       tx_ready,
+
+    // Debug: current Avalon polling state (for SW[8] LED view)
+    output logic [2:0] dbg_state
 
 `ifdef SIMULATION
     ,
@@ -28,6 +31,7 @@ module jtag_uart_link (
     assign tx_ready     = 1'b1;
     assign sim_tx_data  = tx_data;
     assign sim_tx_valid = tx_valid;
+    assign dbg_state    = 3'd0;
     wire _unused_sim = &{1'b0, clk, rst_n, rx_ready};
 `else
     logic        av_chipselect;
@@ -65,6 +69,12 @@ module jtag_uart_link (
 
     assign tx_ready = !tx_full;
 
+    // A byte is available only if it is not the one being popped this
+    // cycle (pop_tx is registered, so tx_count lags by one cycle).
+    // Without this, the last byte of every reply was followed by a stale
+    // FIFO entry (e.g. NUL), corrupting the next host line.
+    wire        tx_avail = pop_tx ? (tx_count > 7'd1) : !tx_empty;
+
     typedef enum logic [2:0] {
         ST_POLL_RX    = 3'd0,
         ST_CHECK_WSPC = 3'd1,
@@ -76,6 +86,8 @@ module jtag_uart_link (
     logic [3:0]  poll_div;
     logic [15:0] tx_drop_timer;
     logic        pop_tx;
+
+    assign dbg_state = state;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -121,7 +133,7 @@ module jtag_uart_link (
                     av_read_n     <= 1'b1;
                     av_write_n    <= 1'b1;
                     poll_div      <= poll_div + 4'd1;
-                    if (!tx_empty) begin
+                    if (tx_avail) begin
                         av_chipselect <= 1'b1;
                         av_address    <= 1'b1;
                         av_read_n     <= 1'b0;

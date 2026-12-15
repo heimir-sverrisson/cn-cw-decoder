@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import base64
+import io
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
 
 from de10_host import (
     De10HostClient,
+    SubprocessJtagTransport,
     extract_wav_stft_int8,
     find_jtag_terminal_binary,
     format_pcm_block_cmds,
@@ -275,3 +277,26 @@ def test_find_jtag_terminal_binary_discovery(tmp_path: Path) -> None:
     with patch("shutil.which", side_effect=fake_which):
         resolved = find_jtag_terminal_binary(None)
         assert Path(resolved) == juart.resolve()
+
+
+def test_subprocess_transport_filters_nuls_and_banners() -> None:
+    """Verify SubprocessJtagTransport strips stray NULs and tool banners."""
+    fake_stdout = io.StringIO(
+        "juart-terminal: connected (Use Ctrl-C to terminate)\n"
+        "\x00\x00\n"
+        "\x00OK DE10 CW\x00\r\n"
+        "D 43 C\n"
+    )
+    fake_stdin = io.StringIO()
+    mock_proc = MagicMock()
+    mock_proc.stdout = fake_stdout
+    mock_proc.stdin = fake_stdin
+
+    with patch("subprocess.Popen", return_value=mock_proc):
+        tr = SubprocessJtagTransport("/usr/bin/juart-terminal", cable=1)
+        assert tr.read_line(1.0) == "OK DE10 CW"
+        assert tr.read_line(1.0) == "D 43 C"
+        tr.write_line("P")
+        assert fake_stdin.getvalue() == "P\n"
+        tr.close()
+        mock_proc.terminate.assert_called_once()

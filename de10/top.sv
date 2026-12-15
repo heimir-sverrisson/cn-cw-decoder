@@ -46,6 +46,8 @@ module top (
     logic [7:0] tx_data;
     logic       tx_valid;
     logic       tx_ready;
+    logic [2:0] link_state;
+    logic [4:0] parser_flags;
 
     jtag_uart_link u_link (
         .clk          (clk_sys),
@@ -55,7 +57,8 @@ module top (
         .rx_ready     (rx_ready),
         .tx_data      (tx_data),
         .tx_valid     (tx_valid),
-        .tx_ready     (tx_ready)
+        .tx_ready     (tx_ready),
+        .dbg_state    (link_state)
 `ifdef SIMULATION
         ,
         .sim_rx_data  (sim_rx_data),
@@ -104,7 +107,7 @@ module top (
     wire unused_inputs = &{
         1'b0,
         key_n[1],
-        sw[8:0],
+        sw[7:0],
         tcn_argmax_id,
         tcn_logit_valid,
         tcn_logit_ch,
@@ -135,7 +138,8 @@ module top (
         .stft_peak_level (host_stft_peak),
         .pcm_sample      (pcm_sample),
         .pcm_valid       (pcm_valid),
-        .pcm_ready       (pcm_ready)
+        .pcm_ready       (pcm_ready),
+        .dbg_flags       (parser_flags)
     );
 
     cw_stft_agc u_stft_agc (
@@ -205,7 +209,13 @@ module top (
     end
 
     always_comb begin
-        if (sw[9]) begin
+        if (sw[9] && sw[8]) begin
+            // SW[9]+SW[8] UP: parser/link internals
+            // 9=pending_f_ack 8=sending_resp 7=has_pending_dec
+            // 6=pushing_a 5=pushing_w 4=tx_ready 3=heartbeat
+            // 2..0=jtag_uart_link state
+            ledr = {parser_flags, tx_ready, hb_cnt[23], link_state};
+        end else if (sw[9]) begin
             // Diagnostic view when SW[9] is UP: live pipeline busy/ready flags
             ledr = {
                 rx_ready,

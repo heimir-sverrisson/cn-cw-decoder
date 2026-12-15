@@ -43,7 +43,11 @@ module cmd_parser (
     // Signed 16-bit 8 kHz PCM output stream to cw_stft_agc
     output logic signed [15:0] pcm_sample,
     output logic               pcm_valid,
-    input  logic               pcm_ready
+    input  logic               pcm_ready,
+
+    // Debug: {pending_f_ack, sending_resp, has_pending_dec, pushing_a,
+    //         pushing_w} for the SW[8] LED view
+    output logic [4:0]         dbg_flags
 );
     logic [7:0] line_buf [0:79];
     logic [6:0] line_len;
@@ -86,6 +90,10 @@ module cmd_parser (
                    && !pushing_w
                    && !dsp_busy
                    && !tcn_busy;
+
+    assign dbg_flags = {
+        pending_f_ack, sending_resp, has_pending_dec, pushing_a, pushing_w
+    };
 
     function automatic logic [3:0] hex_nibble(input logic [7:0] ch);
         if (ch >= "0" && ch <= "9")

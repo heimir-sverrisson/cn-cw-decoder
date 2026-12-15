@@ -91,7 +91,10 @@ class SubprocessJtagTransport:
         """Read stdout lines asynchronously and filter tool banners."""
         assert self._proc.stdout is not None
         for raw in self._proc.stdout:
-            clean = raw.rstrip("\r\n")
+            # Drop NULs/control chars so stray link bytes never hide a reply
+            clean = "".join(
+                ch for ch in raw.rstrip("\r\n") if ch >= " " or ch == "\t"
+            ).strip()
             if not clean:
                 continue
             if clean.startswith(BANNER_PREFIXES):
@@ -314,8 +317,8 @@ class De10HostClient:
 
     def ping(self) -> str:
         """Send PING ('P') and verify 'OK DE10 CW' reply (with retry)."""
-        step_wait = min(1.5, max(0.01, self._timeout_s / 3.0))
-        for attempt in range(3):
+        step_wait = max(0.01, self._timeout_s / 2.0)
+        for attempt in range(2):
             if attempt > 0:
                 self._tr.write_line("")
             self._tr.write_line("P")
@@ -333,8 +336,8 @@ class De10HostClient:
 
     def reset_board(self) -> str:
         """Send RESET ('R') to clear marquee, S-meter, DSP, CTC, and FIFOs."""
-        step_wait = min(1.5, max(0.01, self._timeout_s / 3.0))
-        for attempt in range(3):
+        step_wait = max(0.01, self._timeout_s / 2.0)
+        for attempt in range(2):
             if attempt > 0:
                 self._tr.write_line("")
             self._tr.write_line("R")
@@ -393,6 +396,8 @@ class De10HostClient:
                     on_char(ch)
             if resp.startswith("OK DE10"):
                 return
+            if not ch:
+                logger.debug("Ignoring unexpected line: %r", resp)
 
     def _collect_reply(
         self,
