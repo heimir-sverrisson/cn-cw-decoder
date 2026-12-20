@@ -22,7 +22,7 @@ QSYS_DIR    := $(if $(wildcard $(QUARTUS_BIN)../../qsys/bin/qsys-script),$(QUART
 QSYS_SCRIPT := $(if $(shell command -v qsys-script 2>/dev/null),qsys-script,$(QSYS_DIR)/qsys-script)
 QSYS_GEN    := $(if $(shell command -v qsys-generate 2>/dev/null),qsys-generate,$(QSYS_DIR)/qsys-generate)
 
-.PHONY: all ip project build program flash sim sim-f2 sim-f3 sim-f4 sim-f5 sim-vga lint clean
+.PHONY: all ip project build program flash sim sim-sdram sim-f2 sim-f3 sim-f4 sim-f5 sim-vga lint clean
 
 all: build
 
@@ -60,7 +60,15 @@ program: $(SOF)
 flash: $(POF)
 	$(QUARTUS_PGM) -m jtag -o "pv;$(POF)@1"
 
-sim: sim-f2 sim-f3 sim-f4 sim-f5 sim-vga
+sim: sim-sdram sim-f2 sim-f3 sim-f4 sim-f5 sim-vga
+
+sim-sdram: rtl/sdram_ctrl_64b.sv tb/sim_is42s16320d.sv tb/tb_sdram_ctrl.sv
+	mkdir -p sim_out
+	verilator --binary -Wall -DSIMULATION -Wno-DECLFILENAME -Wno-TIMESCALEMOD \
+		--top-module tb_sdram_ctrl rtl/sdram_ctrl_64b.sv \
+		tb/sim_is42s16320d.sv tb/tb_sdram_ctrl.sv \
+		-o tb_sdram_sim --Mdir sim_out/vsdram
+	./sim_out/vsdram/tb_sdram_sim
 
 sim-f2: $(RTL_SRCS) $(ROM_HEXS) tb/tb_phase_f2.sv
 	mkdir -p sim_out
