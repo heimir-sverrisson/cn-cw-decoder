@@ -300,3 +300,30 @@ def test_subprocess_transport_filters_nuls_and_banners() -> None:
         assert fake_stdin.getvalue() == "P\n"
         tr.close()
         mock_proc.terminate.assert_called_once()
+
+
+def test_host_client_listen_collects_autonomous_a0_chars() -> None:
+    """Verify --listen gathers 'D <HH> <C>' lines pushed in SW[0]=1 mode."""
+    lines = ["D 43 C", "D 51 Q", "OK DE10 CW", None, "D 20", "D 4B K"]
+    now = [0.0]
+
+    class ListenTransport:
+        def write_line(self, line: str) -> None:
+            raise AssertionError(f"listen must not send commands: {line!r}")
+
+        def read_line(self, timeout_s: float) -> str | None:
+            now[0] += 0.1
+            return lines.pop(0) if lines else None
+
+        def close(self) -> None:
+            pass
+
+    seen: list[str] = []
+    client = De10HostClient(ListenTransport(), timeout_s=1.0)
+    text = client.listen(
+        duration_s=2.0,
+        on_char=seen.append,
+        clock=lambda: now[0],
+    )
+    assert text == "CQ K"
+    assert "".join(seen) == "CQ K"

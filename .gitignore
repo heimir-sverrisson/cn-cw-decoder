@@ -16,6 +16,8 @@ de10/rom/*.json
 de10/ip/jtag_uart/
 de10/ip/jtag_uart.qsys
 de10/ip/*.sopcinfo
+de10/ip/adc_a0/
+de10/ip/adc_a0.qsys
 de10/sim_out/
 de10/db/
 de10/incremental_db/

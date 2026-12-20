@@ -1,6 +1,19 @@
-// DE10-Lite Top-Level CW Decoder (Phase F4: JTAG-UART + On-Chip 8 kHz Causal
-// STFT/Log-EMA AGC + 8-Lane INT8 Dilated TCN + Greedy CTC + Marquee/S-Meter).
-module top (
+// DE10-Lite Top-Level CW Decoder (Phase F5: JTAG-UART + MAX 10 ADC Arduino A0
+// audio input + On-Chip 8 kHz Causal STFT/Log-EMA AGC + 8-Lane INT8 Dilated
+// TCN + Greedy CTC + Marquee/S-Meter + VGA console).
+//
+// Switches / keys:
+//   SW[0]    0 = host USB PCM/STFT stream, 1 = live Arduino A0 analog audio
+//            (any change resets the STFT/AGC and TCN state)
+//   SW[1]    VGA amber theme
+//   SW[4:2]  A0 digital gain, x2^SW[4:2] (0 = 12-bit ADC full scale maps to
+//            16-bit PCM full scale)
+//   SW[9:8]  LED view: 00 tone bar, 01 ADC status, 10 pipeline, 11 link
+//   KEY[0]   reset / clear screen
+module top #(
+    // ADC command period in clk_sys cycles: 25 MHz / 125 = 200 kHz raw rate
+    parameter int ADC_CMD_DIV = 125
+) (
     input  logic       clk_50,
     input  logic [1:0] key_n,
     input  logic [9:0] sw,
@@ -22,7 +35,9 @@ module top (
     input  logic [7:0] sim_rx_data,
     input  logic       sim_rx_valid,
     output logic [7:0] sim_tx_data,
-    output logic       sim_tx_valid
+    output logic       sim_tx_valid,
+    input  logic [11:0] sim_adc_code,
+    output logic       sim_adc_strobe
 `endif
 );
     // Use 25.0 MHz global system clock (40.0 ns period) on MAX 10 silicon for
@@ -83,10 +98,43 @@ module top (
     logic               host_stft_valid;
     logic [6:0]         host_stft_peak;
 
-    // Host 8 kHz 16-bit PCM stream ("A" / "W" commands) -> On-Chip STFT+AGC
+    // Host 8 kHz 16-bit PCM stream ("A" / "W" commands)
     logic signed [15:0] pcm_sample;
     logic               pcm_valid;
     logic               pcm_ready;
+
+    // Arduino A0 8 kHz 16-bit PCM stream (MAX 10 ADC + CIC/FIR decimator)
+    logic signed [15:0] adc_pcm;
+    logic               adc_pcm_valid;
+    logic               adc_pcm_ready;
+    logic               adc_pll_locked;
+    logic               adc_alive;
+    logic               adc_overrun;
+    logic               adc_clip;
+    logic [5:0]         adc_level;
+
+    // SW[0] audio source select, synchronized; a change pulses a DSP/TCN reset
+    logic [2:0]         src_sync;
+    wire                adc_mode   = src_sync[1];
+    wire                src_change = src_sync[2] ^ src_sync[1];
+    wire                dsp_rst    = soft_rst || src_change;
+
+    // Selected PCM stream -> On-Chip STFT+AGC. The unselected source is
+    // drained (ready = 1) so host pushes never hang and the ADC never flags
+    // overruns while it is not in use.
+    wire signed [15:0]  dsp_pcm       = adc_mode ? adc_pcm : pcm_sample;
+    wire                dsp_pcm_valid = adc_mode ? adc_pcm_valid : pcm_valid;
+    logic               dsp_pcm_ready;
+    assign pcm_ready     = adc_mode ? 1'b1 : dsp_pcm_ready;
+    assign adc_pcm_ready = adc_mode ? dsp_pcm_ready : 1'b1;
+
+    always_ff @(posedge clk_sys or negedge rst_n) begin
+        if (!rst_n) begin
+            src_sync <= 3'b000;
+        end else begin
+            src_sync <= {src_sync[1:0], sw[0]};
+        end
+    end
 
     logic               dsp_busy;
     logic [63:0]        dsp_stft_lo;
@@ -112,7 +160,7 @@ module top (
     wire unused_inputs = &{
         1'b0,
         key_n[1],
-        sw[7:2],
+        sw[7:5],
         tcn_argmax_id,
         tcn_logit_valid,
         tcn_logit_ch,
@@ -147,13 +195,37 @@ module top (
         .dbg_flags       (parser_flags)
     );
 
+    max10_audio_adc #(
+        .CMD_DIV     (ADC_CMD_DIV),
+        .ADC_CHANNEL (5'd1)          // DE10-Lite Arduino A0 = ADC1 channel 1
+    ) u_audio_adc (
+        .clk            (clk_sys),
+        .rst_n          (rst_n),
+        .clk_50         (clk_50),
+        .clear_flags    (dsp_rst),
+        .gain_sel       (sw[4:2]),
+        .pcm_out        (adc_pcm),
+        .pcm_valid      (adc_pcm_valid),
+        .pcm_ready      (adc_pcm_ready),
+        .pll_locked     (adc_pll_locked),
+        .adc_alive      (adc_alive),
+        .overrun_sticky (adc_overrun),
+        .clip_sticky    (adc_clip),
+        .level_bar      (adc_level)
+`ifdef SIMULATION
+        ,
+        .sim_adc_code   (sim_adc_code),
+        .sim_adc_strobe (sim_adc_strobe)
+`endif
+    );
+
     cw_stft_agc u_stft_agc (
         .clk             (clk_sys),
         .rst_n           (rst_n),
-        .soft_rst        (soft_rst),
-        .pcm_in          (pcm_sample),
-        .pcm_valid       (pcm_valid),
-        .pcm_ready       (pcm_ready),
+        .soft_rst        (dsp_rst),
+        .pcm_in          (dsp_pcm),
+        .pcm_valid       (dsp_pcm_valid),
+        .pcm_ready       (dsp_pcm_ready),
         .tcn_busy        (tcn_busy),
         .busy            (dsp_busy),
         .stft_vec_lo     (dsp_stft_lo),
@@ -165,7 +237,7 @@ module top (
     cw_tcn_core u_tcn_core (
         .clk              (clk_sys),
         .rst_n            (rst_n),
-        .soft_rst         (soft_rst),
+        .soft_rst         (dsp_rst),
         .stft_vec_lo      (tcn_stft_lo),
         .stft_vec_hi      (tcn_stft_hi),
         .stft_valid       (tcn_stft_valid),
@@ -222,7 +294,7 @@ module top (
             hb_cnt            <= 24'd0;
         end else begin
             hb_cnt <= hb_cnt + 24'd1;
-            if (soft_rst) begin
+            if (dsp_rst) begin
                 active_peak_level <= 7'd0;
             end else if (dsp_stft_valid) begin
                 active_peak_level <= dsp_stft_peak;
@@ -239,6 +311,18 @@ module top (
             // 6=pushing_a 5=pushing_w 4=tx_ready 3=heartbeat
             // 2..0=jtag_uart_link state
             ledr = {parser_flags, tx_ready, hb_cnt[23], link_state};
+        end else if (sw[8]) begin
+            // SW[8] UP alone: A0 audio input status
+            // 9=ADC PLL locked 8=ADC sample heartbeat 7=PCM overrun (sticky)
+            // 6=gain clip (sticky) 5..0=A0 peak level, -36..-6 dBFS in 6 dB
+            // steps (independent of the SW[4:2] gain)
+            ledr = {
+                adc_pll_locked,
+                adc_alive,
+                adc_overrun,
+                adc_clip,
+                adc_level
+            };
         end else if (sw[9]) begin
             // Diagnostic view when SW[9] is UP: live pipeline busy/ready flags
             ledr = {

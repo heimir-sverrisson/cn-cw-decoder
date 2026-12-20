@@ -2,13 +2,15 @@ PROJECT  := top
 SOF      := output_files/$(PROJECT).sof
 POF      := output_files/$(PROJECT).pof
 JTAG_QIP := ip/jtag_uart/synthesis/jtag_uart.qip
+ADC_QIP  := ip/adc_a0/synthesis/adc_a0.qip
 
 VGA_SRCS := rtl/vga_font_8x16.sv rtl/vga_cw_console.sv
 DSP_SRCS := rtl/rfft256_hann.sv rtl/log_ema_agc.sv rtl/cw_stft_agc.sv
+ADC_SRCS := rtl/adc_fir_rom.sv rtl/max10_audio_adc.sv
 TCN_SRCS := rtl/tcn_roms.sv rtl/tcn_fifo_arena.sv rtl/tcn_mac8_engine.sv \
             rtl/ctc_greedy_decoder.sv rtl/cw_tcn_core.sv
 RTL_SRCS := rtl/jtag_uart_link.sv rtl/hex_marquee.sv $(VGA_SRCS) \
-            rtl/cmd_parser.sv $(DSP_SRCS) $(TCN_SRCS) top.sv
+            rtl/cmd_parser.sv $(ADC_SRCS) $(DSP_SRCS) $(TCN_SRCS) top.sv
 ROM_HEXS := rom/weights_bank0_64b.hex rom/weights_bank1_64b.hex \
             rom/bias_i32.hex rom/mult_i16.hex rom/layer_desc.hex
 
@@ -20,11 +22,11 @@ QSYS_DIR    := $(if $(wildcard $(QUARTUS_BIN)../../qsys/bin/qsys-script),$(QUART
 QSYS_SCRIPT := $(if $(shell command -v qsys-script 2>/dev/null),qsys-script,$(QSYS_DIR)/qsys-script)
 QSYS_GEN    := $(if $(shell command -v qsys-generate 2>/dev/null),qsys-generate,$(QSYS_DIR)/qsys-generate)
 
-.PHONY: all ip project build program flash sim sim-f2 sim-f3 sim-f4 sim-vga lint clean
+.PHONY: all ip project build program flash sim sim-f2 sim-f3 sim-f4 sim-f5 sim-vga lint clean
 
 all: build
 
-ip: $(JTAG_QIP)
+ip: $(JTAG_QIP) $(ADC_QIP)
 
 $(JTAG_QIP): ip/gen_jtag_uart.tcl
 	mkdir -p ip
@@ -32,9 +34,18 @@ $(JTAG_QIP): ip/gen_jtag_uart.tcl
 	$(QSYS_SCRIPT) --script=ip/gen_jtag_uart.tcl
 	$(QSYS_GEN) ip/jtag_uart.qsys --synthesis=VERILOG --output-directory=ip/jtag_uart
 
+$(ADC_QIP): ip/gen_adc.tcl
+	mkdir -p ip
+	rm -rf ip/adc_a0
+	$(QSYS_SCRIPT) --script=ip/gen_adc.tcl
+	$(QSYS_GEN) ip/adc_a0.qsys --synthesis=VERILOG --output-directory=ip/adc_a0
+
+rtl/adc_fir_rom.sv: tools/gen_adc_fir.py
+	python3 tools/gen_adc_fir.py
+
 project: $(PROJECT).qpf
 
-$(PROJECT).qpf: project.tcl $(JTAG_QIP)
+$(PROJECT).qpf: project.tcl $(JTAG_QIP) $(ADC_QIP)
 	$(QUARTUS_SH) -t project.tcl
 	touch $(PROJECT).qpf
 
@@ -49,7 +60,7 @@ program: $(SOF)
 flash: $(POF)
 	$(QUARTUS_PGM) -m jtag -o "pv;$(POF)@1"
 
-sim: sim-f2 sim-f3 sim-f4 sim-vga
+sim: sim-f2 sim-f3 sim-f4 sim-f5 sim-vga
 
 sim-f2: $(RTL_SRCS) $(ROM_HEXS) tb/tb_phase_f2.sv
 	mkdir -p sim_out
@@ -70,6 +81,13 @@ sim-f4: $(RTL_SRCS) $(ROM_HEXS) tb/tb_phase_f4.sv
 		-o tb_f4_sim --Mdir sim_out/vf4
 	./sim_out/vf4/tb_f4_sim
 
+sim-f5: $(RTL_SRCS) $(ROM_HEXS) tb/tb_phase_f5.sv
+	mkdir -p sim_out
+	verilator --binary -Wall -DSIMULATION -Wno-DECLFILENAME -Wno-TIMESCALEMOD \
+		--top-module tb_phase_f5 $(RTL_SRCS) tb/tb_phase_f5.sv \
+		-o tb_f5_sim --Mdir sim_out/vf5
+	./sim_out/vf5/tb_f5_sim
+
 sim-vga: $(VGA_SRCS) tb/tb_vga_console.sv
 	mkdir -p sim_out
 	verilator --binary -Wall -Wno-DECLFILENAME -Wno-TIMESCALEMOD \
@@ -81,4 +99,4 @@ lint: $(RTL_SRCS)
 	verilator --lint-only -Wall -DSIMULATION --top-module top $(RTL_SRCS)
 
 clean:
-	rm -rf db incremental_db output_files sim_out ip/jtag_uart ip/jtag_uart.qsys ip/*.sopcinfo $(PROJECT).qpf $(PROJECT).qsf *.rpt *.chg
+	rm -rf db incremental_db output_files sim_out ip/jtag_uart ip/jtag_uart.qsys ip/adc_a0 ip/adc_a0.qsys ip/*.sopcinfo $(PROJECT).qpf $(PROJECT).qsf *.rpt *.chg

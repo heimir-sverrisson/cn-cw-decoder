@@ -216,3 +216,73 @@ the DE10-Lite's onboard `64 MB` SDRAM.)*
    `juart-terminal` / `nios2-terminal`, zero extra hardware wires).
 3. **Display Scope**: **USB terminal + 6-digit 7-segment marquee + 10-LED tone
    bar** (VGA omitted for now, keeping M9K utilization at `156 / 182`).
+
+---
+
+## 5. Phase F5 Implementation Notes (as built)
+
+### Signal chain (`rtl/max10_audio_adc.sv`)
+
+| Stage | Rate | Detail |
+| :--- | ---: | :--- |
+| `altpll` | 10 MHz | `clk_50 / 5` → Modular ADC clock (the ADC block needs a PLL C0 clock) |
+| Modular ADC (`ip/gen_adc.tcl`, "ADC control core only") | 200 kHz | ADC1 channel 1 = Arduino **A0**, internal 2.5 V ref, one Avalon-ST command every 125 `clk_sys` cycles |
+| 4th-order CIC, R = 5 | 40 kHz | 24-bit wrap-around, gain 625 |
+| 64-tap Kaiser FIR, ↓5 (`rtl/adc_fir_rom.sv`, from `tools/gen_adc_fir.py`) | 8 kHz | Q1.17 taps, ±0.004 dB to 2.5 kHz, ≤ −70 dB above 5.5 kHz (−78 dB at the 7.0–7.47 kHz band that folds onto the CW bins) |
+| DC removal | 8 kHz | leaky integrator, ~1.2 Hz corner |
+| Normalize + gain | 8 kHz | ×16/625 (12-bit FS → 16-bit FS), then `<< SW[4:2]` with saturation |
+| 512-sample FIFO (1 M9K) | 8 kHz | absorbs STFT/TCN frame bursts (sim peak fill: 32) |
+
+`SW[0]` selects A0 vs. host USB PCM into `cw_stft_agc`. Any change to `SW[0]`
+resets the STFT/AGC + TCN state; the unselected source is drained so host
+`A`/`W` pushes never hang.
+
+### Board controls
+
+| Control | Function |
+| :--- | :--- |
+| `SW[0]` | 0 = USB host stream, 1 = live Arduino A0 audio |
+| `SW[1]` | VGA amber theme |
+| `SW[4:2]` | A0 digital gain ×2^n (0 = ADC full scale ↔ PCM full scale; start at 2–3 for line-level audio) |
+| `SW[9:8]` | LED view: `00` tone bar, `01` A0 status, `10` pipeline, `11` link |
+| `KEY[0]` | reset / clear screen |
+
+A0 status view (`SW[8]` up, `SW[9]` down): `LEDR9` PLL locked, `LEDR8` ADC
+heartbeat (~12 Hz blink), `LEDR7` PCM overrun (sticky), `LEDR6` gain clipping
+(sticky; lower `SW[4:2]`), `LEDR5..0` A0 peak level −36…−6 dBFS in 6 dB steps
+(independent of gain). Sticky flags clear on `KEY[0]`, a host `R`, or toggling
+`SW[0]`.
+
+### Audio input circuit (Arduino header)
+
+The DE10-Lite buffers and halves each Arduino analog input, so the header
+accepts 0–5 V and mid-scale is **2.5 V**:
+
+```
+             +5V (Arduino 5V pin)
+              |
+             10k
+              |
+ AF out ---||-+---4.7k---+---- A0
+          1uF |          |
+             10k        10nF
+              |          |
+ AF gnd -----GND--------GND--- GND
+```
+
+* 10 k / 10 k divider biases the input at 2.5 V (mid-scale).
+* 1 µF AC coupling into the 5 kΩ bias node: ~32 Hz high-pass.
+* 4.7 kΩ + 10 nF: 3.4 kHz anti-alias low-pass ahead of the 200 kHz sampler.
+* Keep the swing well under ±2.5 V; with headphone-level audio, raise
+  `SW[4:2]` until the level LEDs show about −18…−12 dBFS and `LEDR6` stays dark.
+
+### Build / verify / run
+
+```
+make ip            # JTAG-UART + Modular ADC IP (qsys-script/qsys-generate)
+make sim-f5        # ADC chain unit tests + end-to-end A0 -> "CQ CQ" decode
+make build         # full Quartus compile
+make program       # volatile .sof over JTAG
+make flash         # permanent .pof in MAX 10 internal flash (standalone)
+python de10_host.py --listen        # print text decoded from A0 (SW[0] up)
+```

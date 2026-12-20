@@ -35,7 +35,11 @@ module tb_phase_f2;
         .sim_rx_data  (sim_rx_data),
         .sim_rx_valid (sim_rx_valid),
         .sim_tx_data  (sim_tx_data),
-        .sim_tx_valid (sim_tx_valid)
+        .sim_tx_valid (sim_tx_valid),
+        .sim_adc_code   (12'd2048),
+        /* verilator lint_off PINCONNECTEMPTY */
+        .sim_adc_strobe ()
+        /* verilator lint_on PINCONNECTEMPTY */
     );
 
     byte tx_log [0:255];

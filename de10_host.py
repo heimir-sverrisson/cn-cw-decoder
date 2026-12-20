@@ -376,6 +376,42 @@ class De10HostClient:
             sleep_fn(char_delay_s)
         return replies
 
+    def listen(
+        self,
+        duration_s: float = 0.0,
+        on_char: Callable[[str], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> str:
+        """Collect autonomous 'D <HH> <C>' chars (SW[0] = 1 A0 audio mode).
+
+        Runs for duration_s seconds (0 = until KeyboardInterrupt) and returns
+        the decoded transcript.
+        """
+        chars: list[str] = []
+        deadline = clock() + duration_s if duration_s > 0.0 else None
+        try:
+            while True:
+                if deadline is not None:
+                    rem = deadline - clock()
+                    if rem <= 0.0:
+                        break
+                    wait_s = min(0.25, rem)
+                else:
+                    wait_s = 0.25
+                resp = self._tr.read_line(wait_s)
+                if resp is None:
+                    continue
+                ch = parse_decoded_char_from_reply(resp)
+                if ch:
+                    chars.append(ch)
+                    if on_char is not None:
+                        on_char(ch)
+                else:
+                    logger.debug("Ignoring unexpected line: %r", resp)
+        except KeyboardInterrupt:
+            pass
+        return "".join(chars)
+
     def _sync_ping_barrier(
         self,
         chars: list[str],
@@ -662,6 +698,40 @@ def _run_host_stft_wav_decode(
         logger.info("Hardware DE10-Lite CER vs reference: %.2f%%", cer)
 
 
+def _run_demo_stft(
+    client: De10HostClient,
+    args: argparse.Namespace,
+) -> None:
+    """Stream packed golden STFT frames and print FPGA-decoded CW."""
+    frames = load_packed_stft_hex(args.demo_stft)
+    if args.max_frames > 0:
+        frames = frames[: args.max_frames]
+    transcript = client.decode_stft_frames(
+        frames,
+        fast=bool(args.fast),
+        on_char=_print_live_char,
+    )
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+    logger.info(
+        "Decoded %d golden STFT frames -> %r",
+        len(frames),
+        transcript,
+    )
+
+
+def _run_listen(client: De10HostClient, duration_s: float) -> None:
+    """Print CW decoded on-chip from live Arduino A0 audio (SW[0] UP)."""
+    logger.info(
+        "Listening for CW decoded from Arduino A0 audio (SW[0] must be UP)%s",
+        "" if duration_s <= 0.0 else f" for {duration_s:.0f} s",
+    )
+    transcript = client.listen(duration_s=duration_s, on_char=_print_live_char)
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+    logger.info("A0 transcript: %r", transcript)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     """Create CLI argument parser for DE10-Lite JTAG-UART CW decoding."""
     parser = argparse.ArgumentParser(
@@ -738,6 +808,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Stream at full 8 KiB FIFO pipelined USB-Blaster throughput.",
     )
     parser.add_argument(
+        "--listen",
+        type=float,
+        nargs="?",
+        const=0.0,
+        default=None,
+        metavar="SECONDS",
+        help="Print text decoded from live Arduino A0 audio (set SW[0] UP); "
+        "runs for SECONDS, or until Ctrl-C if omitted.",
+    )
+    parser.add_argument(
         "--max-frames",
         type=int,
         default=0,
@@ -764,12 +844,15 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.reset:
             print(client.reset_board())
-        has_action = (
-            args.reset
-            or args.marquee is not None
-            or args.wav is not None
-            or args.demo_stft is not None
-            or args.decode_wav is not None
+        has_action = args.reset or any(
+            arg is not None
+            for arg in (
+                args.marquee,
+                args.wav,
+                args.demo_stft,
+                args.decode_wav,
+                args.listen,
+            )
         )
         if args.ping or not has_action:
             print(client.ping())
@@ -781,25 +864,13 @@ def main(argv: list[str] | None = None) -> int:
             if reps:
                 print(reps[-1])
         if args.demo_stft is not None:
-            frames = load_packed_stft_hex(args.demo_stft)
-            if args.max_frames > 0:
-                frames = frames[: args.max_frames]
-            transcript = client.decode_stft_frames(
-                frames,
-                fast=bool(args.fast),
-                on_char=_print_live_char,
-            )
-            sys.stdout.write("\n")
-            sys.stdout.flush()
-            logger.info(
-                "Decoded %d golden STFT frames -> %r",
-                len(frames),
-                transcript,
-            )
+            _run_demo_stft(client, args)
         if args.wav is not None:
             _run_pcm_wav_decode(client, args)
         if args.decode_wav is not None:
             _run_host_stft_wav_decode(client, args)
+        if args.listen is not None:
+            _run_listen(client, args.listen)
     return 0
 
 

@@ -13,11 +13,14 @@ set_global_assignment -name INTERNAL_FLASH_UPDATE_MODE "SINGLE IMAGE WITH ERAM"
 set_instance_assignment -name GLOBAL_SIGNAL "GLOBAL CLOCK" -to clk_25_reg
 
 set_global_assignment -name QIP_FILE ip/jtag_uart/synthesis/jtag_uart.qip
+set_global_assignment -name QIP_FILE ip/adc_a0/synthesis/adc_a0.qip
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/jtag_uart_link.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/hex_marquee.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/vga_font_8x16.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/vga_cw_console.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/cmd_parser.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/adc_fir_rom.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/max10_audio_adc.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/rfft256_hann.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/log_ema_agc.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/cw_stft_agc.sv
