@@ -13,6 +13,7 @@ fpga_export/
 fpga_export_de10/
 de10/rom/*.hex
 de10/rom/*.json
+de10/rom/*.mif
 de10/ip/jtag_uart/
 de10/ip/jtag_uart.qsys
 de10/ip/*.sopcinfo

@@ -1,4 +1,4 @@
-"""Pack INT8 CW TCN weights into unified DE10-Lite M9K ROMs & bit-verify."""
+"""Pack INT8 CW TCN weights into DE10-Lite M9K/SDRAM/UFM tables & verify."""
 
 from __future__ import annotations
 
@@ -17,19 +17,41 @@ from cw_tokenizer import CwTokenizer
 
 logger = logging.getLogger(__name__)
 
-MAX_DE10_CHANNELS: Final[int] = 64
+MAX_DE10_CHANNELS: Final[int] = 128
 LANE_WIDTH: Final[int] = 8
-WEIGHT_BANK0_WORDS: Final[int] = 8192
-WEIGHT_BANK1_WORDS: Final[int] = 512
-MAX_WEIGHT_WORDS: Final[int] = WEIGHT_BANK0_WORDS + WEIGHT_BANK1_WORDS
-BIAS_MULT_DEPTH: Final[int] = 2048
-FIFO_ARENA_SLOTS: Final[int] = 1024
-DESC_ROM_DEPTH: Final[int] = 32
+MAX_WEIGHT_WORDS: Final[int] = 65536
+BIAS_MULT_DEPTH: Final[int] = 8192
+FIFO_ARENA_SLOTS: Final[int] = 2048
+DESC_ROM_DEPTH: Final[int] = 64
 
 
 @dataclass(frozen=True)
 class LayerDescriptor:
-    """128-bit micro-instruction for one TCN hardware convolution stage."""
+    """128-bit micro-instruction for one TCN hardware convolution stage.
+
+    Bit layout [127:0] (matching cw_tcn_core.sv):
+      [127]     valid          (1b)
+      [126]     is_depthwise   (1b)
+      [125]     has_fifo       (1b)
+      [124]     has_res        (1b)
+      [123]     relu           (1b)
+      [122]     is_head        (1b)
+      [121:120] src_buf        (2b)
+      [119:118] dst_buf        (2b)
+      [117:116] res_buf        (2b)
+      [115:111] in_slices      (5b, 1..16 for C <= 128)
+      [110:103] out_ch         (8b, 1..128)
+      [102:99]  kernel_size    (4b, 1..15)
+      [98:90]   dilation       (9b, 1..256)
+      [89:84]   shift          (6b, 0..63)
+      [83:78]   res_shift      (6b, 0..63)
+      [77:62]   res_mult       (16b, 0..65535)
+      [61:46]   weight_base    (16b, 0..65535)
+      [45:33]   bias_base      (13b, 0..8191)
+      [32:21]   fifo_base      (12b, 0..4095)
+      [20:9]    fifo_depth     (12b, 0..4095)
+      [8:0]     reserved       (9b, 0)
+    """
 
     valid: int
     is_depthwise: int
@@ -64,17 +86,17 @@ class LayerDescriptor:
             | ((self.src_buf & 0x3) << 120)
             | ((self.dst_buf & 0x3) << 118)
             | ((self.res_buf & 0x3) << 116)
-            | ((self.in_slices & 0xF) << 112)
-            | ((self.out_ch & 0xFF) << 104)
-            | ((self.kernel_size & 0xF) << 100)
-            | ((self.dilation & 0xFF) << 92)
-            | ((self.shift & 0x3F) << 86)
-            | ((self.res_shift & 0x3F) << 80)
-            | ((self.res_mult & 0xFFFF) << 64)
-            | ((self.weight_base & 0xFFFF) << 48)
-            | ((self.bias_base & 0xFFF) << 36)
-            | ((self.fifo_base & 0xFFF) << 24)
-            | ((self.fifo_depth & 0xFFF) << 12)
+            | ((self.in_slices & 0x1F) << 111)
+            | ((self.out_ch & 0xFF) << 103)
+            | ((self.kernel_size & 0xF) << 99)
+            | ((self.dilation & 0x1FF) << 90)
+            | ((self.shift & 0x3F) << 84)
+            | ((self.res_shift & 0x3F) << 78)
+            | ((self.res_mult & 0xFFFF) << 62)
+            | ((self.weight_base & 0xFFFF) << 46)
+            | ((self.bias_base & 0x1FFF) << 33)
+            | ((self.fifo_base & 0xFFF) << 21)
+            | ((self.fifo_depth & 0xFFF) << 9)
         )
         return int(word)
 
@@ -91,23 +113,23 @@ class LayerDescriptor:
             src_buf=(word >> 120) & 0x3,
             dst_buf=(word >> 118) & 0x3,
             res_buf=(word >> 116) & 0x3,
-            in_slices=(word >> 112) & 0xF,
-            out_ch=(word >> 104) & 0xFF,
-            kernel_size=(word >> 100) & 0xF,
-            dilation=(word >> 92) & 0xFF,
-            shift=(word >> 86) & 0x3F,
-            res_shift=(word >> 80) & 0x3F,
-            res_mult=(word >> 64) & 0xFFFF,
-            weight_base=(word >> 48) & 0xFFFF,
-            bias_base=(word >> 36) & 0xFFF,
-            fifo_base=(word >> 24) & 0xFFF,
-            fifo_depth=(word >> 12) & 0xFFF,
+            in_slices=(word >> 111) & 0x1F,
+            out_ch=(word >> 103) & 0xFF,
+            kernel_size=(word >> 99) & 0xF,
+            dilation=(word >> 90) & 0x1FF,
+            shift=(word >> 84) & 0x3F,
+            res_shift=(word >> 78) & 0x3F,
+            res_mult=(word >> 62) & 0xFFFF,
+            weight_base=(word >> 46) & 0xFFFF,
+            bias_base=(word >> 33) & 0x1FFF,
+            fifo_base=(word >> 21) & 0xFFF,
+            fifo_depth=(word >> 9) & 0xFFF,
         )
 
 
 @dataclass(frozen=True)
 class PackedRomSummary:
-    """Resource usage summary for generated DE10-Lite M9K ROM tables."""
+    """Resource usage summary for generated DE10-Lite ROM/SDRAM/UFM tables."""
 
     rom_dir: Path
     channels: int
@@ -281,6 +303,45 @@ def _write_fixed_hex(
     zero_line = "0" * hex_digits
     lines.extend([zero_line] * (depth - len(values)))
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _write_weight_images(out: Path, weight_words_64b: Sequence[int]) -> None:
+    """Emit 64b weight stream, 16b SDRAM image, and 32b Altera UFM .mif."""
+    n64 = len(weight_words_64b)
+    _write_fixed_hex(out / "weights_64b.hex", weight_words_64b, n64, 16)
+
+    halfwords_16b: list[int] = []
+    words_32b: list[int] = []
+    for w64 in weight_words_64b:
+        val = int(w64) & 0xFFFFFFFFFFFFFFFF
+        halfwords_16b.append(val & 0xFFFF)
+        halfwords_16b.append((val >> 16) & 0xFFFF)
+        halfwords_16b.append((val >> 32) & 0xFFFF)
+        halfwords_16b.append((val >> 48) & 0xFFFF)
+        words_32b.append(val & 0xFFFFFFFF)
+        words_32b.append((val >> 32) & 0xFFFFFFFF)
+
+    _write_fixed_hex(
+        out / "weights_sdram_16b.hex",
+        halfwords_16b,
+        len(halfwords_16b),
+        4,
+    )
+
+    mif_lines = [
+        "WIDTH=32;",
+        f"DEPTH={len(words_32b)};",
+        "ADDRESS_RADIX=HEX;",
+        "DATA_RADIX=HEX;",
+        "CONTENT BEGIN",
+    ]
+    for addr, w32 in enumerate(words_32b):
+        mif_lines.append(f"    {addr:05X} : {w32:08X};")
+    mif_lines.append("END;")
+    (out / "weights_ufm_32b.mif").write_text(
+        "\n".join(mif_lines) + "\n",
+        encoding="utf-8",
+    )
 
 
 def _read_hex_ints(path: Path, signed_bits: int | None = None) -> list[int]:
@@ -465,11 +526,9 @@ def simulate_packed_roms(
     rom_dir: str | Path,
     stft_q_i8: NDArray[np.int8],
 ) -> NDArray[np.int16]:
-    """Bit-simulate DE10-Lite RTL micro-sequencer using ONLY .hex ROM files."""
+    """Bit-simulate DE10-Lite RTL micro-sequencer using ONLY packed files."""
     rdir = Path(rom_dir)
-    bank0 = _read_hex_ints(rdir / "weights_bank0_64b.hex")
-    bank1 = _read_hex_ints(rdir / "weights_bank1_64b.hex")
-    weights_64b = bank0 + bank1
+    weights_64b = _read_hex_ints(rdir / "weights_64b.hex")
     biases_i32 = _read_hex_ints(rdir / "bias_i32.hex", signed_bits=32)
     mults_i16 = _read_hex_ints(rdir / "mult_i16.hex", signed_bits=16)
     desc_words = _read_hex_ints(rdir / "layer_desc.hex")
@@ -513,13 +572,60 @@ def simulate_packed_roms(
     return np.asarray(out_logits, dtype=np.int16)
 
 
+def _export_golden_files(
+    exp: Path,
+    out: Path,
+    verify_frames: int,
+) -> tuple[int, str]:
+    """Bit-verify packed ROMs against golden_vectors.npz and emit hex files."""
+    golden_path = exp / "golden_vectors" / "golden_vectors.npz"
+    if not golden_path.is_file() or verify_frames <= 0:
+        return 0, ""
+
+    with np.load(golden_path) as g_npz:
+        stft_q = g_npz["stft_q_i8"][:verify_frames]
+        ref_logits = g_npz["logits_i16"][:verify_frames]
+        pcm_need = 128 + max(0, int(stft_q.shape[0]) - 1) * 64
+        pcm16_slice = (
+            g_npz["pcm16"][:pcm_need]
+            if "pcm16" in g_npz
+            else np.zeros(0, dtype=np.int16)
+        )
+
+    sim_logits = simulate_packed_roms(out, stft_q)
+    if not np.array_equal(sim_logits, ref_logits):
+        max_err = int(np.max(np.abs(sim_logits - ref_logits)))
+        raise RuntimeError(
+            f"ROM simulation mismatch against golden logits: max_err={max_err}"
+        )
+
+    verified_n = int(stft_q.shape[0])
+    if pcm16_slice.size > 0:
+        pcm_vals = [int(v) & 0xFFFF for v in pcm16_slice]
+        _write_fixed_hex(out / "golden_pcm16.hex", pcm_vals, len(pcm_vals), 4)
+
+    stft_words: list[int] = []
+    for t in range(verified_n):
+        row = [int(v) for v in stft_q[t]]
+        stft_words.append(pack_8x_i8_to_u64(row[:8]))
+        stft_words.append(pack_8x_i8_to_u64(row[8:16]))
+    _write_fixed_hex(
+        out / "golden_stft_64b.hex", stft_words, len(stft_words), 16
+    )
+
+    best_ids = np.argmax(ref_logits, axis=1).astype(int).tolist()
+    _write_fixed_hex(out / "golden_argmax_u8.hex", best_ids, len(best_ids), 2)
+    decoded_slice = CwTokenizer().decode_ctc_ids(best_ids)
+    return verified_n, decoded_slice
+
+
 def pack_export_for_de10(
-    export_dir: str | Path = "fpga_export_de10",
+    export_dir: str | Path = "fpga_export",
     rom_dir: str | Path = "de10/rom",
     dilations: Sequence[int] | None = None,
-    verify_frames: int = 256,
+    verify_frames: int = 512,
 ) -> PackedRomSummary:
-    """Pack exported weights_int8.npz into DE10 M9K .hex files and verify."""
+    """Pack exported weights_int8.npz into DE10 ROM/SDRAM/UFM files."""
     exp = Path(export_dir)
     out = Path(rom_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -527,10 +633,14 @@ def pack_export_for_de10(
     with np.load(exp / "weights_int8.npz") as w_npz:
         stem_w = w_npz["stem_weight_i8"]
         channels = int(stem_w.shape[0])
-        if channels > MAX_DE10_CHANNELS or channels % LANE_WIDTH != 0:
+        if (
+            channels < LANE_WIDTH
+            or channels > MAX_DE10_CHANNELS
+            or channels % LANE_WIDTH != 0
+        ):
             raise ValueError(
-                f"DE10 M9K packer requires channels in {{8..64}} step 8, "
-                f"got {channels}"
+                f"DE10 packer requires channels in {{8..{MAX_DE10_CHANNELS}}} "
+                f"step 8, got {channels}"
             )
         dils = _infer_dilations(w_npz, dilations)
         acc = _RomAccumulator([], [], [], [])
@@ -620,69 +730,27 @@ def pack_export_for_de10(
         raise ValueError(
             f"FIFO slots {acc.fifo_cursor} > {FIFO_ARENA_SLOTS}"
         )
+    if len(acc.descriptors) >= DESC_ROM_DEPTH:
+        raise ValueError(
+            f"Layers {len(acc.descriptors)} >= {DESC_ROM_DEPTH} "
+            "(need >=1 zero sentinel slot)"
+        )
 
-    b0 = acc.weight_words[:WEIGHT_BANK0_WORDS]
-    b1 = acc.weight_words[WEIGHT_BANK0_WORDS:]
-    _write_fixed_hex(
-        out / "weights_bank0_64b.hex", b0, WEIGHT_BANK0_WORDS, 16
-    )
-    _write_fixed_hex(
-        out / "weights_bank1_64b.hex", b1, WEIGHT_BANK1_WORDS, 16
-    )
+    _write_weight_images(out, acc.weight_words)
     _write_fixed_hex(out / "bias_i32.hex", acc.biases, BIAS_MULT_DEPTH, 8)
     _write_fixed_hex(out / "mult_i16.hex", acc.mults, BIAS_MULT_DEPTH, 4)
     desc_u128 = [d.to_u128() for d in acc.descriptors]
     _write_fixed_hex(out / "layer_desc.hex", desc_u128, DESC_ROM_DEPTH, 32)
 
-    verified_n = 0
-    golden_path = exp / "golden_vectors" / "golden_vectors.npz"
-    if golden_path.is_file() and verify_frames > 0:
-        with np.load(golden_path) as g_npz:
-            stft_q = g_npz["stft_q_i8"][:verify_frames]
-            ref_logits = g_npz["logits_i16"][:verify_frames]
-            pcm_need = 128 + max(0, int(stft_q.shape[0]) - 1) * 64
-            pcm16_slice = (
-                g_npz["pcm16"][:pcm_need]
-                if "pcm16" in g_npz
-                else np.zeros(0, dtype=np.int16)
-            )
-        sim_logits = simulate_packed_roms(out, stft_q)
-        if not np.array_equal(sim_logits, ref_logits):
-            max_err = int(np.max(np.abs(sim_logits - ref_logits)))
-            raise RuntimeError(
-                f"ROM simulation mismatch against golden logits: max_err="
-                f"{max_err}"
-            )
-        verified_n = int(stft_q.shape[0])
-
-        # Write 64-bit packed golden STFT frames, PCM16, & expected argmax IDs
-        if pcm16_slice.size > 0:
-            pcm_vals = [int(v) & 0xFFFF for v in pcm16_slice]
-            _write_fixed_hex(
-                out / "golden_pcm16.hex", pcm_vals, len(pcm_vals), 4
-            )
-        stft_words: list[int] = []
-        for t in range(verified_n):
-            row = [int(v) for v in stft_q[t]]
-            stft_words.append(pack_8x_i8_to_u64(row[:8]))
-            stft_words.append(pack_8x_i8_to_u64(row[8:16]))
-        _write_fixed_hex(
-            out / "golden_stft_64b.hex", stft_words, len(stft_words), 16
-        )
-        best_ids = np.argmax(ref_logits, axis=1).astype(int).tolist()
-        _write_fixed_hex(
-            out / "golden_argmax_u8.hex", best_ids, len(best_ids), 2
-        )
-        tok = CwTokenizer()
-        decoded_slice = tok.decode_ctc_ids(best_ids)
-    else:
-        decoded_slice = ""
+    verified_n, decoded_slice = _export_golden_files(exp, out, verify_frames)
 
     meta = {
         "channels": channels,
         "dilations": list(dils),
         "num_layers": len(acc.descriptors),
         "weight_words_64b": len(acc.weight_words),
+        "weight_halfwords_16b": 4 * len(acc.weight_words),
+        "weight_words_ufm_32b": 2 * len(acc.weight_words),
         "bias_entries": len(acc.biases),
         "fifo_slots_used": acc.fifo_cursor,
         "golden_frames_verified": verified_n,
@@ -693,11 +761,14 @@ def pack_export_for_de10(
         encoding="utf-8",
     )
     logger.info(
-        "Packed DE10 ROMs: %d layers, %d/8704 weight words, "
-        "%d/1024 FIFO slots (%d golden frames bit-exact).",
+        "Packed DE10 C=%d ROMs: %d layers, %d/%d weight words, "
+        "%d/%d FIFO slots (%d golden frames bit-exact).",
+        channels,
         len(acc.descriptors),
         len(acc.weight_words),
+        MAX_WEIGHT_WORDS,
         acc.fifo_cursor,
+        FIFO_ARENA_SLOTS,
         verified_n,
     )
     return PackedRomSummary(
@@ -713,21 +784,21 @@ def pack_export_for_de10(
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    """Create CLI argument parser for DE10-Lite M9K ROM packing."""
+    """Create CLI argument parser for DE10-Lite ROM/SDRAM/UFM packing."""
     parser = argparse.ArgumentParser(
-        description="Pack exported INT8 TCN weights into DE10-Lite M9K ROMs."
+        description="Pack exported INT8 TCN weights into DE10-Lite ROMs."
     )
     parser.add_argument(
         "--export-dir",
         type=Path,
-        default=Path("fpga_export_de10"),
-        help="Input export_fpga directory (default: fpga_export_de10).",
+        default=Path("fpga_export"),
+        help="Input export_fpga directory (default: fpga_export).",
     )
     parser.add_argument(
         "--rom-dir",
         type=Path,
         default=Path("de10/rom"),
-        help="Output .hex ROM directory (default: de10/rom).",
+        help="Output .hex/.mif ROM directory (default: de10/rom).",
     )
     parser.add_argument(
         "--verify-frames",
@@ -739,7 +810,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point for DE10-Lite M9K ROM generation."""
+    """CLI entry point for DE10-Lite ROM/SDRAM/UFM generation."""
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
