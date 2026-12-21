@@ -15,28 +15,44 @@ from de10_host import (
     SubprocessJtagTransport,
     extract_wav_stft_int8,
     find_jtag_terminal_binary,
+    format_model_load_cmds,
     format_pcm_block_cmds,
     format_stft_frame_cmd,
     load_packed_stft_hex,
+    load_ufm_hex_words,
     load_wav_pcm16,
     parse_decoded_char_from_reply,
+    parse_status_reply,
 )
 from morse_generator import MorseCodeGenerator
-from pack_de10_roms import pack_8x_i8_to_u64
+from pack_de10_roms import (
+    UFM_MAGIC_U32,
+    compute_ufm_hash_u32,
+    pack_8x_i8_to_u64,
+)
 
 
 class FakeJtagTransport:
-    """In-memory mock of DE10-Lite Phase F4 cmd_parser + DSP + TCN replies."""
+    """In-memory mock of DE10-Lite Phase C4 cmd_parser + loader + TCN."""
 
     def __init__(
         self,
         drop_replies: bool = False,
         scheduled_chars: dict[int, str] | None = None,
         scheduled_pcm_chars: dict[int, str] | None = None,
+        initial_model_ready: bool = True,
+        initial_sdram_ready: bool = True,
+        initial_hash: str = "A633A439",
     ) -> None:
         self.sent_lines: list[str] = []
         self.replies: list[str] = []
         self.decoded_pcm: list[int] = []
+        self.uploaded_words: list[int] = []
+        self.model_ready: bool = initial_model_ready
+        self.sdram_ready: bool = initial_sdram_ready
+        self.model_hash: str = initial_hash
+        self._load_active: bool = False
+        self._expected_words: int = 0
         self.closed: bool = False
         self._drop: bool = drop_replies
         self._scheduled: dict[int, str] = (
@@ -48,6 +64,33 @@ class FakeJtagTransport:
             else {}
         )
         self._frame_idx: int = 0
+
+    def _ingest_model_words(self, words: list[int]) -> None:
+        """Simulate ufm_weight_loader 'CW12' header & digest checks."""
+        if not self._load_active:
+            return
+        for w in words:
+            if not self._load_active:
+                break
+            idx = len(self.uploaded_words)
+            val = int(w) & 0xFFFFFFFF
+            if idx == 0 and val != UFM_MAGIC_U32:
+                self._load_active = False
+                self.model_ready = False
+                break
+            self.uploaded_words.append(val)
+            if len(self.uploaded_words) == 3:
+                n_w64 = self.uploaded_words[1]
+                n_bm = self.uploaded_words[2]
+                self._expected_words = 4 + (2 * n_w64) + (2 * n_bm) + 256
+            if (
+                self._expected_words >= 4
+                and len(self.uploaded_words) >= self._expected_words
+            ):
+                calc = compute_ufm_hash_u32(self.uploaded_words[4:])
+                self.model_hash = f"{calc:08X}"
+                self.model_ready = calc == self.uploaded_words[3]
+                self._load_active = False
 
     def _record_pcm_samples(self, samples: list[int]) -> None:
         """Append decoded signed 16-bit PCM samples and emit D lines."""
@@ -76,13 +119,40 @@ class FakeJtagTransport:
             self.replies.append(f"F_OK {peak:02X}")
         self._frame_idx += 1
 
+    def _handle_model_cmd(self, cmd: str, up: str) -> bool:
+        """Handle Phase C4 'Q', 'B', 'L', and 'U' commands if matched."""
+        if up == "Q":
+            m_ch = "1" if self.model_ready else "0"
+            s_ch = "1" if self.sdram_ready else "0"
+            self.replies.append(f"STAT {m_ch}{s_ch} {self.model_hash}")
+            return True
+        if up == "B":
+            self.uploaded_words.clear()
+            self._expected_words = 0
+            self._load_active = True
+            self.model_ready = False
+            self.model_hash = "811C9DC5"
+            self.replies.append("OK B")
+            return True
+        if up.startswith("L "):
+            raw = base64.b64decode(cmd[2:].encode("ascii"))
+            arr_u32 = np.frombuffer(raw, dtype="<u4")
+            self._ingest_model_words([int(v) for v in arr_u32])
+            return True
+        if up.startswith("U ") and len(cmd) == 10:
+            self._ingest_model_words([int(cmd[2:10], 16)])
+            return True
+        return False
+
     def write_line(self, line: str) -> None:
-        """Record command and enqueue realistic Phase F4 FPGA responses."""
+        """Record command and enqueue realistic Phase C4 FPGA responses."""
         cmd = line.strip()
         self.sent_lines.append(cmd)
         if self._drop:
             return
         up = cmd.upper()
+        if self._handle_model_cmd(cmd, up):
+            return
         if up == "P":
             self.replies.append("OK DE10 CW")
         elif up == "R":
@@ -200,7 +270,7 @@ def test_host_client_fast_stft_and_pcm_streaming() -> None:
         assert "".join(live_pcm) == "CQ"
         assert fake.decoded_pcm == pcm_in.tolist()
         diag = client.run_diagnostics()
-        assert len(diag) == 7
+        assert len(diag) == 8
         assert all(ok for _, ok, _ in diag)
 
     assert fake.closed is True
@@ -327,3 +397,53 @@ def test_host_client_listen_collects_autonomous_a0_chars() -> None:
     )
     assert text == "CQ K"
     assert "".join(seen) == "CQ K"
+
+
+def test_model_upload_status_and_auto_ensure(tmp_path: Path) -> None:
+    """Verify 'Q'/'B'/'L'/'U' model image upload and volatile .sof fallback."""
+    assert parse_status_reply("STAT 11 A633A439") == (True, True, "A633A439")
+    assert parse_status_reply("STAT 01 811c9dc5") == (False, True, "811C9DC5")
+    assert parse_status_reply("STAT 21 A633A439") is None
+    assert parse_status_reply("OK DE10 CW") is None
+
+    # Build a valid 274-word 'CW12' image (N_w64 = 5, N_bm = 4, 64 descs)
+    # 4 + 10 + 4 + 4 + 256 = 278 words -> 23x 'L' (276 words) + 2x 'U'
+    n_w64, n_bm = 5, 4
+    payload = [
+        ((i * 0x01020305) ^ 0x5A5AA5A5) & 0xFFFFFFFF for i in range(274)
+    ]
+    digest = compute_ufm_hash_u32(payload)
+    image = [UFM_MAGIC_U32, n_w64, n_bm, digest, *payload]
+
+    cmds = format_model_load_cmds(image)
+    assert sum(1 for c in cmds if c.startswith("L ")) == 23
+    assert sum(1 for c in cmds if c.startswith("U ")) == 2
+
+    hex_path = tmp_path / "weights_ufm_32b.hex"
+    hex_path.write_text(
+        "\n".join(f"{w:08x}" for w in image) + "\n",
+        encoding="utf-8",
+    )
+    loaded_arr = load_ufm_hex_words(hex_path)
+    assert loaded_arr.tolist() == image
+
+    bad_hex = tmp_path / "bad_ufm.hex"
+    bad_hex.write_text("ffffffff\n00000000\n00000000\n00000000\n")
+    with pytest.raises(ValueError, match="Invalid 'CW12'"):
+        load_ufm_hex_words(bad_hex)
+
+    fake = FakeJtagTransport(
+        initial_model_ready=False,
+        initial_sdram_ready=True,
+        initial_hash="811C9DC5",
+    )
+    with De10HostClient(fake) as client:
+        assert client.query_status() == (False, True, "811C9DC5")
+        got_hash = client.ensure_model_loaded(hex_path)
+        assert got_hash == f"{digest:08X}"
+        assert fake.uploaded_words == image
+        assert client.query_status() == (True, True, f"{digest:08X}")
+        # Second ensure_model_loaded is an instant no-op (already STAT 11)
+        sent_before = len(fake.sent_lines)
+        assert client.ensure_model_loaded(hex_path) == f"{digest:08X}"
+        assert len(fake.sent_lines) == sent_before + 1

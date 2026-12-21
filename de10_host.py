@@ -21,7 +21,11 @@ from numpy.typing import NDArray
 
 from cw_features import FRONTEND_SAMPLE_RATE, StreamingCwFrontend
 from cw_tokenizer import compute_cer
-from pack_de10_roms import unpack_u64_to_8x_i8
+from pack_de10_roms import (
+    UFM_MAGIC_U32,
+    compute_ufm_hash_u32,
+    unpack_u64_to_8x_i8,
+)
 from wav_spectrogram import load_wav_mono
 
 logger = logging.getLogger(__name__)
@@ -33,6 +37,9 @@ BANNER_PREFIXES: Final[tuple[str, ...]] = (
 PCM_BLOCK_SAMPLES: Final[int] = 24
 FAST_PCM_SYNC_BLOCKS: Final[int] = 8
 FAST_STFT_SYNC_FRAMES: Final[int] = 16
+MODEL_BLOCK_WORDS: Final[int] = 12
+MODEL_SYNC_LINES: Final[int] = 8
+DEFAULT_UFM_HEX_PATH: Final[Path] = Path("de10/rom/weights_ufm_32b.hex")
 DEFAULT_TAIL_SECONDS: Final[float] = 1.0
 
 
@@ -135,7 +142,7 @@ class SubprocessJtagTransport:
                 self._proc.stdin.close()
             self._proc.terminate()
             self._proc.wait(timeout=1.5)
-        except (OSError, subprocess.TimeoutExpired):
+        except OSError, subprocess.TimeoutExpired:
             self._proc.kill()
 
 
@@ -205,6 +212,69 @@ def format_pcm_block_cmds(pcm_i16: NDArray[np.int16]) -> list[str]:
         cmds.append(f"A {val:04x}")
         idx += 1
     return cmds
+
+
+def format_model_load_cmds(
+    words_u32: Sequence[int] | NDArray[np.uint32],
+) -> list[str]:
+    """Pack 32-bit 'CW12' model image words into 'L <b64>' & 'U <8hex>'."""
+    flat = np.asarray(words_u32, dtype="<u4").reshape(-1)
+    cmds: list[str] = []
+    idx = 0
+    n_total = int(flat.size)
+
+    while idx + 3 <= n_total:
+        chunk_len = min(MODEL_BLOCK_WORDS, ((n_total - idx) // 3) * 3)
+        raw_bytes = flat[idx : idx + chunk_len].tobytes()
+        b64_str = base64.b64encode(raw_bytes).decode("ascii")
+        cmds.append(f"L {b64_str}")
+        idx += chunk_len
+
+    while idx < n_total:
+        val = int(flat[idx]) & 0xFFFFFFFF
+        cmds.append(f"U {val:08X}")
+        idx += 1
+    return cmds
+
+
+def load_ufm_hex_words(hex_path: str | Path) -> NDArray[np.uint32]:
+    """Load and validate a 32-bit 'CW12' UFM/JTAG model image (.hex)."""
+    path = Path(hex_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Model UFM hex image not found: {path}")
+    words = [
+        int(ln.strip(), 16) & 0xFFFFFFFF
+        for ln in path.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    if len(words) < 4 or words[0] != UFM_MAGIC_U32:
+        raise ValueError(
+            f"Invalid 'CW12' model image header in {path} (len={len(words)})"
+        )
+    calc_hash = compute_ufm_hash_u32(words[4:])
+    if calc_hash != words[3]:
+        raise ValueError(
+            f"Corrupt 'CW12' digest in {path}: "
+            f"header={words[3]:08X} != calc={calc_hash:08X}"
+        )
+    return np.asarray(words, dtype=np.uint32)
+
+
+def parse_status_reply(reply: str) -> tuple[bool, bool, str] | None:
+    """Parse 'STAT <M><S> <8hex>' into (model_ready, sdram_ready, hash_hex)."""
+    tokens = reply.strip().split()
+    if len(tokens) != 3 or tokens[0] != "STAT" or len(tokens[1]) != 2:
+        return None
+    flags, hash_tok = tokens[1], tokens[2].upper()
+    if flags[0] not in ("0", "1") or flags[1] not in ("0", "1"):
+        return None
+    if len(hash_tok) != 8:
+        return None
+    try:
+        int(hash_tok, 16)
+    except ValueError:
+        return None
+    return (flags[0] == "1", flags[1] == "1", hash_tok)
 
 
 def parse_decoded_char_from_reply(reply: str) -> str:
@@ -352,6 +422,100 @@ class De10HostClient:
                 if resp.startswith("OK RST"):
                     return resp
         raise TimeoutError("Timed out waiting for DE10-Lite RESET reply")
+
+    def query_status(self) -> tuple[bool, bool, str]:
+        """Query ('Q') -> (model_ready, sdram_init_done, hash_8hex)."""
+        step_wait = max(0.01, self._timeout_s / 2.0)
+        for attempt in range(2):
+            if attempt > 0:
+                self._tr.write_line("")
+            self._tr.write_line("Q")
+            deadline = time.monotonic() + step_wait
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                resp = self._tr.read_line(rem)
+                if resp is None:
+                    break
+                parsed = parse_status_reply(resp)
+                if parsed is not None:
+                    return parsed
+        raise TimeoutError("Timed out waiting for DE10-Lite STATUS ('Q')")
+
+    def _begin_model_load(self) -> None:
+        """Send 'B' command and wait for 'OK B' ack from cmd_parser."""
+        self._tr.write_line("B")
+        deadline = time.monotonic() + self._timeout_s
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            resp = self._tr.read_line(rem)
+            if resp is None:
+                break
+            if resp.startswith("OK B"):
+                return
+        raise TimeoutError("Timed out waiting for DE10-Lite 'OK B' reply")
+
+    def upload_model_image(
+        self,
+        words_u32: Sequence[int] | NDArray[np.uint32],
+        sync_every: int = MODEL_SYNC_LINES,
+    ) -> str:
+        """Stream a 32-bit 'CW12' model image into SDRAM Bank 0 & M9K RAMs."""
+        arr = np.asarray(words_u32, dtype=np.uint32).reshape(-1)
+        if arr.size < 4 or int(arr[0]) != UFM_MAGIC_U32:
+            raise ValueError("upload_model_image requires a 'CW12' image")
+        expected_hash = f"{int(arr[3]) & 0xFFFFFFFF:08X}"
+        self._begin_model_load()
+
+        cmds = format_model_load_cmds(arr)
+        stride = max(1, int(sync_every))
+        unsynced = 0
+        sink_chars: list[str] = []
+        for cmd in cmds:
+            self._tr.write_line(cmd)
+            unsynced += 1
+            if unsynced >= stride:
+                self._sync_ping_barrier(sink_chars, None)
+                unsynced = 0
+        if unsynced > 0:
+            self._sync_ping_barrier(sink_chars, None)
+
+        model_ok, sdram_ok, got_hash = self.query_status()
+        if not (sdram_ok and model_ok and got_hash == expected_hash):
+            raise RuntimeError(
+                f"Model upload verification failed: model_ok={model_ok} "
+                f"sdram_ok={sdram_ok} hash={got_hash} (exp {expected_hash})"
+            )
+        return got_hash
+
+    def ensure_model_loaded(
+        self,
+        ufm_hex_path: str | Path = DEFAULT_UFM_HEX_PATH,
+    ) -> str:
+        """Auto-upload 'CW12' weights if volatile .sof booted blank UFM."""
+        model_ok, sdram_ok, got_hash = self.query_status()
+        if not sdram_ok:
+            raise RuntimeError("DE10-Lite SDRAM controller not initialized")
+        if model_ok:
+            return got_hash
+        words = load_ufm_hex_words(ufm_hex_path)
+        logger.info(
+            "Volatile .sof detected (STAT 01); uploading %d-word C=128 model "
+            "from %s...",
+            words.size,
+            ufm_hex_path,
+        )
+        t0 = time.monotonic()
+        loaded_hash = self.upload_model_image(words)
+        logger.info(
+            "Uploaded & verified C=128 model (%s) in %.2f s.",
+            loaded_hash,
+            time.monotonic() - t0,
+        )
+        return loaded_hash
 
     def send_marquee(
         self,
@@ -551,8 +715,32 @@ class De10HostClient:
             self._sync_ping_barrier(chars, on_char)
         return " ".join("".join(chars).split())
 
-    def run_diagnostics(self) -> list[tuple[str, bool, float]]:
-        """Run 7 escalating JTAG-UART & DSP/TCN probes; stop on first fail."""
+    def run_diagnostics(
+        self,
+        ufm_hex_path: Path | None = None,
+    ) -> list[tuple[str, bool, float]]:
+        """Run 8 escalating SDRAM/model/JTAG-UART/DSP/TCN hardware probes."""
+        results: list[tuple[str, bool, float]] = []
+        t0_q = time.monotonic()
+        try:
+            model_ok, sdram_ok, _ = self.query_status()
+            if not sdram_ok:
+                dt_q = (time.monotonic() - t0_q) * 1000.0
+                results.append(("0. SDRAM & Model Status ('Q')", False, dt_q))
+                return results
+            if not model_ok and ufm_hex_path is not None:
+                if ufm_hex_path.is_file():
+                    self.ensure_model_loaded(ufm_hex_path)
+                    model_ok = True
+            dt_q = (time.monotonic() - t0_q) * 1000.0
+            results.append(("0. SDRAM & Model Status ('Q')", model_ok, dt_q))
+            if not model_ok:
+                return results
+        except TimeoutError, RuntimeError:
+            dt_q = (time.monotonic() - t0_q) * 1000.0
+            results.append(("0. SDRAM & Model Status ('Q')", False, dt_q))
+            return results
+
         probes: list[tuple[str, list[str]]] = [
             ("1. PING ('P')", []),
             ("2. Single hex PCM ('A 0100')", ["A 0100"]),
@@ -563,7 +751,6 @@ class De10HostClient:
             ("7. Burst 8x 64-char Base64 (538 B)", [f"W {'A' * 64}"] * 8),
         ]
         self.reset_board()
-        results: list[tuple[str, bool, float]] = []
         chars: list[str] = []
         for label, cmds in probes:
             t0 = time.monotonic()
@@ -605,16 +792,19 @@ def _print_live_char(ch: str) -> None:
     sys.stdout.flush()
 
 
-def _run_diagnostics(client: De10HostClient) -> None:
+def _run_diagnostics(
+    client: De10HostClient,
+    weights_hex: Path,
+) -> None:
     """Print escalating JTAG-UART probe results and SW[9] LED decode guide."""
-    for label, ok, dt_ms in client.run_diagnostics():
+    for label, ok, dt_ms in client.run_diagnostics(ufm_hex_path=weights_hex):
         status = "PASS" if ok else "FAIL"
         print(f"{status} {label} ({dt_ms:.1f} ms)")
         if not ok:
             print(
-                "Tip: Flip SW[9] UP and check LEDR[9:5] "
+                "Tip: Flip SW[9] UP and check LEDR[9:3] "
                 "(9=rx_ready, 8=dsp_busy, 7=tcn_busy, "
-                "6=pcm_valid, 5=pcm_ready)."
+                "6=pcm_valid, 5=pcm_ready, 4=sdram_ok, 3=model_ready)."
             )
 
 
@@ -757,7 +947,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--diag",
         action="store_true",
-        help="Run 7 escalating JTAG-UART & DSP/TCN hardware probes.",
+        help="Run 8 escalating SDRAM, model, JTAG-UART & DSP/TCN probes.",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="Query ('Q') SDRAM init, C=128 model ready state, and digest.",
+    )
+    parser.add_argument(
+        "--load-weights",
+        type=Path,
+        nargs="?",
+        const=DEFAULT_UFM_HEX_PATH,
+        default=None,
+        metavar="HEX_PATH",
+        help="Upload 32-bit 'CW12' model image over JTAG-UART into SDRAM/M9K.",
+    )
+    parser.add_argument(
+        "--weights-hex",
+        type=Path,
+        default=DEFAULT_UFM_HEX_PATH,
+        help="Default 'CW12' model image auto-uploaded on volatile .sof boot.",
     )
     parser.add_argument(
         "--reset",
@@ -826,6 +1036,57 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _dispatch_decode_actions(
+    client: De10HostClient,
+    args: argparse.Namespace,
+) -> None:
+    """Run marquee and/or CW decode subcommands on an active client."""
+    if args.marquee is not None:
+        reps = client.send_marquee(
+            args.marquee,
+            char_delay_s=max(0.0, args.delay_ms / 1000.0),
+        )
+        if reps:
+            print(reps[-1])
+    if args.demo_stft is not None:
+        _run_demo_stft(client, args)
+    if args.wav is not None:
+        _run_pcm_wav_decode(client, args)
+    if args.decode_wav is not None:
+        _run_host_stft_wav_decode(client, args)
+    if args.listen is not None:
+        _run_listen(client, args.listen)
+
+
+def _run_model_and_status_actions(
+    client: De10HostClient,
+    args: argparse.Namespace,
+) -> bool:
+    """Handle --load-weights, --status, --reset, and auto-model upload."""
+    did_action = False
+    if args.load_weights is not None:
+        words = load_ufm_hex_words(args.load_weights)
+        t0 = time.monotonic()
+        digest = client.upload_model_image(words)
+        dt_s = time.monotonic() - t0
+        print(f"LOADED {digest} ({words.size} words in {dt_s:.2f} s)")
+        did_action = True
+    if args.status:
+        m_ok, s_ok, h_hex = client.query_status()
+        print(f"STAT {int(m_ok)}{int(s_ok)} {h_hex}")
+        did_action = True
+    if args.reset:
+        print(client.reset_board())
+        did_action = True
+
+    decode_targets = (args.wav, args.demo_stft, args.decode_wav, args.listen)
+    if any(t is not None for t in decode_targets):
+        if args.load_weights is None:
+            client.ensure_model_loaded(args.weights_hex)
+        did_action = True
+    return did_action or (args.marquee is not None)
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for DE10-Lite hardware communication and CW decoding."""
     logging.basicConfig(
@@ -840,37 +1101,12 @@ def main(argv: list[str] | None = None) -> int:
     with De10HostClient(transport, timeout_s=t_out) as client:
         transport.wait_until_ready(timeout_s=5.0)
         if args.diag:
-            _run_diagnostics(client)
+            _run_diagnostics(client, args.weights_hex)
             return 0
-        if args.reset:
-            print(client.reset_board())
-        has_action = args.reset or any(
-            arg is not None
-            for arg in (
-                args.marquee,
-                args.wav,
-                args.demo_stft,
-                args.decode_wav,
-                args.listen,
-            )
-        )
+        has_action = _run_model_and_status_actions(client, args)
         if args.ping or not has_action:
             print(client.ping())
-        if args.marquee is not None:
-            reps = client.send_marquee(
-                args.marquee,
-                char_delay_s=max(0.0, args.delay_ms / 1000.0),
-            )
-            if reps:
-                print(reps[-1])
-        if args.demo_stft is not None:
-            _run_demo_stft(client, args)
-        if args.wav is not None:
-            _run_pcm_wav_decode(client, args)
-        if args.decode_wav is not None:
-            _run_host_stft_wav_decode(client, args)
-        if args.listen is not None:
-            _run_listen(client, args.listen)
+        _dispatch_decode_actions(client, args)
     return 0
 
 

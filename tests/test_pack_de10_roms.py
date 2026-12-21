@@ -125,9 +125,13 @@ def test_c64_and_c128_packing_and_bit_exact_rom_simulation(
 
     sdram_lines = (rom_128 / "weights_sdram_16b.hex").read_text().splitlines()
     assert len(sdram_lines) == 35712 * 4
+    expected_ufm_words = 4 + 35712 * 2 + 4280 + 4280 + 64 * 4
+    ufm_hex_lines = (rom_128 / "weights_ufm_32b.hex").read_text().splitlines()
+    assert len(ufm_hex_lines) == expected_ufm_words
+    assert int(ufm_hex_lines[0], 16) == 0x43573132
     mif_text = (rom_128 / "weights_ufm_32b.mif").read_text()
     assert "WIDTH=32;" in mif_text
-    assert f"DEPTH={35712 * 2};" in mif_text
+    assert f"DEPTH={expected_ufm_words};" in mif_text
 
     # Reconstruct 64-bit words from 16-bit SDRAM halfwords and verify equality
     w64_lines = (rom_128 / "weights_64b.hex").read_text().splitlines()

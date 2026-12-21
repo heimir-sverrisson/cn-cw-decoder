@@ -351,7 +351,7 @@ module vga_cw_console (
         localparam logic [80*8-1:0] STR_R7 =
             "  FREQ: 531     594     656  <700HZ>    781     844     906         1KHZ  PASS  ";
         localparam logic [80*8-1:0] STR_R29 =
-            " KEY0:CLEAR | SW1:THEME | CHARS: 0000 | 73.7K INT8 TCN (8.15S RF) | 640X480@60  ";
+            " KEY0:CLEAR | SW1:THEME | CHARS: 0000 | 290K INT8 TCN (16.34S RF) | 640X480@60  ";
         logic [7:0] ch;
         logic [9:0] bit_pos;
         begin

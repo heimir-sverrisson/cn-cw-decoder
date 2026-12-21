@@ -9,11 +9,14 @@ set_global_assignment -name MAX_CORE_JUNCTION_TEMP 85
 set_global_assignment -name NUM_PARALLEL_PROCESSORS 8
 set_global_assignment -name VERILOG_CONSTANT_LOOP_LIMIT 16384
 set_global_assignment -name SAFE_STATE_MACHINE ON
-set_global_assignment -name INTERNAL_FLASH_UPDATE_MODE "SINGLE IMAGE WITH ERAM"
+set_global_assignment -name AUTO_ROM_RECOGNITION OFF
+set_global_assignment -name INTERNAL_FLASH_UPDATE_MODE "SINGLE IMAGE"
 set_instance_assignment -name GLOBAL_SIGNAL "GLOBAL CLOCK" -to clk_25_reg
+set_instance_assignment -name PRESERVE_PLL_COUNTER_ORDER ON -to "altpll:u_sdram_pll*"
 
 set_global_assignment -name QIP_FILE ip/jtag_uart/synthesis/jtag_uart.qip
 set_global_assignment -name QIP_FILE ip/adc_a0/synthesis/adc_a0.qip
+set_global_assignment -name QIP_FILE ip/ufm_rom/synthesis/ufm_rom.qip
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/jtag_uart_link.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/hex_marquee.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/vga_font_8x16.sv
@@ -24,8 +27,9 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/max10_audio_adc.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/rfft256_hann.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/log_ema_agc.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/cw_stft_agc.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sdram_ctrl_64b.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/ufm_weight_loader.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/tcn_roms.sv
-set_global_assignment -name SYSTEMVERILOG_FILE rtl/tcn_fifo_arena.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/tcn_mac8_engine.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/ctc_greedy_decoder.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/cw_tcn_core.sv
@@ -112,6 +116,53 @@ for {set c 0} {$c < 4} {incr c} {
     set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to vga_r[$c]
     set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to vga_g[$c]
     set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to vga_b[$c]
+}
+
+# Onboard 64 MB SDRAM (ISSI IS42S16320D-7TL, 32M x 16-bit, 100 MHz)
+set dram_addr_pins {
+    PIN_U17 PIN_W19 PIN_V18 PIN_U18 PIN_U19 PIN_T18 PIN_T19
+    PIN_R18 PIN_P18 PIN_P19 PIN_T20 PIN_P20 PIN_R20
+}
+for {set a 0} {$a < 13} {incr a} {
+    set_location_assignment [lindex $dram_addr_pins $a] -to dram_addr[$a]
+    set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to dram_addr[$a]
+    set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to dram_addr[$a]
+}
+
+set dram_dq_pins {
+    PIN_Y21 PIN_Y20 PIN_AA22 PIN_AA21 PIN_Y22 PIN_W22 PIN_W20 PIN_V21
+    PIN_P21 PIN_J22 PIN_H21  PIN_H22  PIN_G22 PIN_G20 PIN_G19 PIN_F22
+}
+for {set d 0} {$d < 16} {incr d} {
+    set_location_assignment [lindex $dram_dq_pins $d] -to dram_dq[$d]
+    set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to dram_dq[$d]
+    set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to dram_dq[$d]
+    set_instance_assignment -name FAST_INPUT_REGISTER ON -to dram_dq[$d]
+    set_instance_assignment -name FAST_OUTPUT_ENABLE_REGISTER ON -to dram_dq[$d]
+}
+
+set_location_assignment PIN_T21 -to dram_ba[0]
+set_location_assignment PIN_T22 -to dram_ba[1]
+set_location_assignment PIN_L14 -to dram_clk
+set_location_assignment PIN_N22 -to dram_cke
+set_location_assignment PIN_U20 -to dram_cs_n
+set_location_assignment PIN_U22 -to dram_ras_n
+set_location_assignment PIN_U21 -to dram_cas_n
+set_location_assignment PIN_V20 -to dram_we_n
+set_location_assignment PIN_V22 -to dram_ldqm
+set_location_assignment PIN_J21 -to dram_udqm
+
+foreach sig {
+    dram_ba[0] dram_ba[1] dram_clk dram_cke dram_cs_n
+    dram_ras_n dram_cas_n dram_we_n dram_ldqm dram_udqm
+} {
+    set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to $sig
+}
+foreach sig {
+    dram_ba[0] dram_ba[1] dram_cke dram_cs_n
+    dram_ras_n dram_cas_n dram_we_n dram_ldqm dram_udqm
+} {
+    set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to $sig
 }
 
 project_close

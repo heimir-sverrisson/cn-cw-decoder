@@ -15,6 +15,16 @@ module cw_tcn_core #(
     input  logic [63:0]        stft_vec_hi,
     input  logic               stft_valid,
 
+    // On-Chip M9K Table Write Interface (from ufm_weight_loader)
+    input  logic               tbl_bias_we,
+    input  logic               tbl_mult_we,
+    input  logic [12:0]        tbl_bm_waddr,
+    input  logic [31:0]        tbl_bias_wdata,
+    input  logic [15:0]        tbl_mult_wdata,
+    input  logic               tbl_desc_we,
+    input  logic [5:0]         tbl_desc_waddr,
+    input  logic [127:0]       tbl_desc_wdata,
+
     // External SDRAM Port 1: Sequential / Seekable 64-Bit Weight Reader
     output logic               w_rd_req,
     output logic [15:0]        w_rd_addr,
@@ -158,12 +168,20 @@ module cw_tcn_core #(
         .MULT_HEX (MULT_HEX),
         .DESC_HEX (DESC_HEX)
     ) u_roms (
-        .clk        (clk),
-        .bm_addr    (rom_bm_addr),
-        .bias_rdata (rom_bias_rdata),
-        .mult_rdata (rom_mult_rdata),
-        .desc_addr  (layer_idx),
-        .desc_rdata (rom_desc_rdata)
+        .clk            (clk),
+        .tbl_bias_we    (tbl_bias_we),
+        .tbl_mult_we    (tbl_mult_we),
+        .tbl_bm_waddr   (tbl_bm_waddr),
+        .tbl_bias_wdata (tbl_bias_wdata),
+        .tbl_mult_wdata (tbl_mult_wdata),
+        .tbl_desc_we    (tbl_desc_we),
+        .tbl_desc_waddr (tbl_desc_waddr),
+        .tbl_desc_wdata (tbl_desc_wdata),
+        .bm_addr        (rom_bm_addr),
+        .bias_rdata     (rom_bias_rdata),
+        .mult_rdata     (rom_mult_rdata),
+        .desc_addr      (layer_idx),
+        .desc_rdata     (rom_desc_rdata)
     );
 
     // -----------------------------------------------------------------------

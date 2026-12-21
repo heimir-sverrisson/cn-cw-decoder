@@ -305,21 +305,85 @@ def _write_fixed_hex(
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _write_weight_images(out: Path, weight_words_64b: Sequence[int]) -> None:
-    """Emit 64b weight stream, 16b SDRAM image, and 32b Altera UFM .mif."""
+UFM_MAGIC_U32: Final[int] = 0x43573132  # "CW12"
+UFM_HASH_INIT_U32: Final[int] = 0x811C9DC5
+
+
+def compute_ufm_hash_u32(payload_words_32b: Sequence[int]) -> int:
+    """Compute 32-bit rotate-left-1 XOR checksum matching RTL loader."""
+    acc = UFM_HASH_INIT_U32
+    for raw in payload_words_32b:
+        w32 = int(raw) & 0xFFFFFFFF
+        acc = (((acc << 1) | (acc >> 31)) & 0xFFFFFFFF) ^ w32
+    return acc
+
+
+def _build_ufm_image_words(
+    weight_words_64b: Sequence[int],
+    biases_i32: Sequence[int],
+    mults_i16: Sequence[int],
+    desc_u128: Sequence[int],
+) -> tuple[list[int], int]:
+    """Assemble self-describing 32-bit UFM boot image and payload checksum.
+
+    Layout (32-bit words):
+      [0]                   UFM_MAGIC_U32 (0x43573132 = "CW12")
+      [1]                   N_w64 (number of 64-bit weight words)
+      [2]                   N_bm  (number of active bias/mult channels)
+      [3]                   32-bit rotate-XOR hash over payload [4 .. end-1]
+      [4 .. 4+2*N_w64-1]    SDRAM Bank 0 weights (lo32, hi32 per 64b word)
+      [.. + N_bm]           M9K bias_rom entries (32-bit signed)
+      [.. + N_bm]           M9K mult_rom entries (zero-extended 16-bit)
+      [.. + 64*4]           All 64 x 128-bit M9K desc_rom slots (incl 0s)
+    """
+    payload: list[int] = []
+    for w64 in weight_words_64b:
+        val = int(w64) & 0xFFFFFFFFFFFFFFFF
+        payload.append(val & 0xFFFFFFFF)
+        payload.append((val >> 32) & 0xFFFFFFFF)
+
+    for b32 in biases_i32:
+        payload.append(int(b32) & 0xFFFFFFFF)
+
+    for m16 in mults_i16:
+        payload.append(int(m16) & 0xFFFF)
+
+    padded_descs = list(desc_u128) + [0] * (DESC_ROM_DEPTH - len(desc_u128))
+    for d128 in padded_descs[:DESC_ROM_DEPTH]:
+        dval = int(d128)
+        payload.append(dval & 0xFFFFFFFF)
+        payload.append((dval >> 32) & 0xFFFFFFFF)
+        payload.append((dval >> 64) & 0xFFFFFFFF)
+        payload.append((dval >> 96) & 0xFFFFFFFF)
+
+    digest = compute_ufm_hash_u32(payload)
+    header = [
+        UFM_MAGIC_U32,
+        len(weight_words_64b),
+        len(biases_i32),
+        digest,
+    ]
+    return header + payload, digest
+
+
+def _write_weight_images(
+    out: Path,
+    weight_words_64b: Sequence[int],
+    biases_i32: Sequence[int],
+    mults_i16: Sequence[int],
+    desc_u128: Sequence[int],
+) -> tuple[int, int]:
+    """Emit 64b weights, 16b SDRAM image, and unified 32b UFM .mif/.hex."""
     n64 = len(weight_words_64b)
     _write_fixed_hex(out / "weights_64b.hex", weight_words_64b, n64, 16)
 
     halfwords_16b: list[int] = []
-    words_32b: list[int] = []
     for w64 in weight_words_64b:
         val = int(w64) & 0xFFFFFFFFFFFFFFFF
         halfwords_16b.append(val & 0xFFFF)
         halfwords_16b.append((val >> 16) & 0xFFFF)
         halfwords_16b.append((val >> 32) & 0xFFFF)
         halfwords_16b.append((val >> 48) & 0xFFFF)
-        words_32b.append(val & 0xFFFFFFFF)
-        words_32b.append((val >> 32) & 0xFFFFFFFF)
 
     _write_fixed_hex(
         out / "weights_sdram_16b.hex",
@@ -328,20 +392,34 @@ def _write_weight_images(out: Path, weight_words_64b: Sequence[int]) -> None:
         4,
     )
 
+    ufm_words, digest = _build_ufm_image_words(
+        weight_words_64b,
+        biases_i32,
+        mults_i16,
+        desc_u128,
+    )
+    _write_fixed_hex(
+        out / "weights_ufm_32b.hex",
+        ufm_words,
+        len(ufm_words),
+        8,
+    )
+
     mif_lines = [
         "WIDTH=32;",
-        f"DEPTH={len(words_32b)};",
+        f"DEPTH={len(ufm_words)};",
         "ADDRESS_RADIX=HEX;",
         "DATA_RADIX=HEX;",
         "CONTENT BEGIN",
     ]
-    for addr, w32 in enumerate(words_32b):
+    for addr, w32 in enumerate(ufm_words):
         mif_lines.append(f"    {addr:05X} : {w32:08X};")
     mif_lines.append("END;")
     (out / "weights_ufm_32b.mif").write_text(
         "\n".join(mif_lines) + "\n",
         encoding="utf-8",
     )
+    return len(ufm_words), digest
 
 
 def _read_hex_ints(path: Path, signed_bits: int | None = None) -> list[int]:
@@ -727,19 +805,23 @@ def pack_export_for_de10(
             f"Weight words {len(acc.weight_words)} > {MAX_WEIGHT_WORDS}"
         )
     if acc.fifo_cursor > FIFO_ARENA_SLOTS:
-        raise ValueError(
-            f"FIFO slots {acc.fifo_cursor} > {FIFO_ARENA_SLOTS}"
-        )
+        raise ValueError(f"FIFO slots {acc.fifo_cursor} > {FIFO_ARENA_SLOTS}")
     if len(acc.descriptors) >= DESC_ROM_DEPTH:
         raise ValueError(
             f"Layers {len(acc.descriptors)} >= {DESC_ROM_DEPTH} "
             "(need >=1 zero sentinel slot)"
         )
 
-    _write_weight_images(out, acc.weight_words)
+    desc_u128 = [d.to_u128() for d in acc.descriptors]
+    ufm_words_n, ufm_hash = _write_weight_images(
+        out,
+        acc.weight_words,
+        acc.biases,
+        acc.mults,
+        desc_u128,
+    )
     _write_fixed_hex(out / "bias_i32.hex", acc.biases, BIAS_MULT_DEPTH, 8)
     _write_fixed_hex(out / "mult_i16.hex", acc.mults, BIAS_MULT_DEPTH, 4)
-    desc_u128 = [d.to_u128() for d in acc.descriptors]
     _write_fixed_hex(out / "layer_desc.hex", desc_u128, DESC_ROM_DEPTH, 32)
 
     verified_n, decoded_slice = _export_golden_files(exp, out, verify_frames)
@@ -750,7 +832,8 @@ def pack_export_for_de10(
         "num_layers": len(acc.descriptors),
         "weight_words_64b": len(acc.weight_words),
         "weight_halfwords_16b": 4 * len(acc.weight_words),
-        "weight_words_ufm_32b": 2 * len(acc.weight_words),
+        "ufm_total_words_32b": ufm_words_n,
+        "ufm_model_hash_hex": f"{ufm_hash:08x}",
         "bias_entries": len(acc.biases),
         "fifo_slots_used": acc.fifo_cursor,
         "golden_frames_verified": verified_n,

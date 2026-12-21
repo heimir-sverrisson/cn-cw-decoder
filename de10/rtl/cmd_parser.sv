@@ -10,6 +10,11 @@
 //   "A <4 hex chars>\n"    -> feeds 1x signed 16-bit PCM sample
 //   "W <8*N Base64>\n"     -> feeds 3*N (up to 24) signed 16-bit little-endian
 //                             PCM samples per line with zero ack overhead
+//   "Q\n"                  -> replies "STAT <M><S> <8hex>\n" (model/SDRAM/hash)
+//   "B\n"                  -> begins host model upload, replies "OK B\n"
+//   "U <8 hex chars>\n"    -> feeds 1x 32-bit model image word (zero ack)
+//   "L <16*N Base64>\n"    -> feeds 3*N (up to 12) 32-bit little-endian model
+//                             image words per line with zero ack overhead
 module cmd_parser (
     input  logic               clk,
     input  logic               rst_n,
@@ -25,11 +30,21 @@ module cmd_parser (
     input  logic               tx_ready,
 
     // Downstream status & decoded character stream from cw_stft_agc / cw_tcn_core
+    input  logic               sdram_init_done,
+    input  logic               loader_busy,
+    input  logic               model_ready,
+    input  logic [31:0]        model_hash,
     input  logic               dsp_busy,
     input  logic               tcn_busy,
     input  logic               tcn_frame_done,
     input  logic [7:0]         dec_char_in,
     input  logic               dec_char_valid,
+
+    // Host JTAG-UART neural model upload stream to ufm_weight_loader
+    output logic               host_load_start,
+    output logic [31:0]        host_word_data,
+    output logic               host_word_valid,
+    input  logic               host_word_ready,
 
     // Control & host STFT streaming outputs
     output logic               soft_rst,
@@ -71,28 +86,42 @@ module cmd_parser (
     logic [6:0] m_idx;
     logic [6:0] m_end;
 
-    // PCM pushing state for "A <4hex>" and "W <8*N Base64>" commands
+    // PCM pushing state for "A <4hex>" and "W <8*N Base64>" commands, plus
+    // shared Base64 / hex model loader state for "U <8hex>" and "L <16*N B64>"
     logic               pushing_a;
     logic signed [15:0] a_pcm_reg;
     logic               pushing_w;
+    logic               pushing_u;
+    logic [31:0]        u_w32_reg;
+    logic               pushing_l;
+    logic [1:0]         l_phase;
+    logic [15:0]        l_rem16_q;
     logic               w_load_grp;
     logic [47:0]        w_u48_q;
     logic [6:0]         w_grp_off;
     logic [6:0]         w_end_off;
     logic [1:0]         w_sub3;
 
-    // Hold JTAG-UART RX drain while PCM/DSP/TCN/TX are active so pipelined
-    // commands and trailing "P\n" sync barriers execute strictly in order.
-    assign rx_ready = !pending_f_ack
+    // Hold JTAG-UART RX drain while loader/PCM/DSP/TCN/TX are active so
+    // pipelined commands and trailing "P\n"/"Q\n" barriers execute in order.
+    assign rx_ready = sdram_init_done
+                   && !loader_busy
+                   && !pending_f_ack
                    && !sending_resp
                    && !has_pending_dec
                    && !pushing_a
                    && !pushing_w
+                   && !pushing_u
+                   && !pushing_l
                    && !dsp_busy
-                   && !tcn_busy;
+                   && !(tcn_busy && model_ready);
 
     assign dbg_flags = {
-        pending_f_ack, sending_resp, has_pending_dec, pushing_a, pushing_w
+        pending_f_ack,
+        sending_resp,
+        has_pending_dec,
+        pushing_a || pushing_u,
+        pushing_w || pushing_l
     };
 
     function automatic logic [3:0] hex_nibble(input logic [7:0] ch);
@@ -139,9 +168,11 @@ module cmd_parser (
     logic [6:0]         comb_max_bin;
     logic signed [15:0] comb_a_pcm;
 
-    // Decode active 8-char Base64 block -> registered 48-bit -> 3x PCM16
+    // Decode active 8-char Base64 block -> registered 48-bit -> 3x PCM16 / U32
     logic [47:0]        comb_b64_u48;
     logic signed [15:0] comb_w_pcm;
+    logic [31:0]        comb_u_w32;
+    logic [31:0]        comb_l_w32;
 
     always_comb begin
         for (int k = 0; k < 16; k = k + 1) begin
@@ -189,6 +220,17 @@ module cmd_parser (
             hex_nibble(line_buf[5])
         });
 
+        comb_u_w32 = {
+            hex_nibble(line_buf[2]),
+            hex_nibble(line_buf[3]),
+            hex_nibble(line_buf[4]),
+            hex_nibble(line_buf[5]),
+            hex_nibble(line_buf[6]),
+            hex_nibble(line_buf[7]),
+            hex_nibble(line_buf[8]),
+            hex_nibble(line_buf[9])
+        };
+
         if (w_grp_off <= 7'd72) begin
             comb_b64_u48 = {
                 b64_sextet(line_buf[w_grp_off + 7'd0]),
@@ -210,8 +252,22 @@ module cmd_parser (
             default: comb_w_pcm = $signed({w_u48_q[7:0],   w_u48_q[15:8]});
         endcase
 
-        pcm_valid  = pushing_a || (pushing_w && !w_load_grp);
-        pcm_sample = pushing_a ? a_pcm_reg : comb_w_pcm;
+        case (l_phase)
+            2'd0: comb_l_w32 = {
+                w_u48_q[23:16], w_u48_q[31:24], w_u48_q[39:32], w_u48_q[47:40]
+            };
+            2'd1: comb_l_w32 = {
+                w_u48_q[39:32], w_u48_q[47:40], l_rem16_q
+            };
+            default: comb_l_w32 = {
+                w_u48_q[7:0], w_u48_q[15:8], w_u48_q[23:16], w_u48_q[31:24]
+            };
+        endcase
+
+        pcm_valid       = pushing_a || (pushing_w && !w_load_grp);
+        pcm_sample      = pushing_a ? a_pcm_reg : comb_w_pcm;
+        host_word_valid = pushing_u || (pushing_l && !w_load_grp);
+        host_word_data  = pushing_u ? u_w32_reg : comb_l_w32;
     end
 
     always_ff @(posedge clk or negedge rst_n) begin
@@ -237,6 +293,12 @@ module cmd_parser (
             pushing_a        <= 1'b0;
             a_pcm_reg        <= 16'sd0;
             pushing_w        <= 1'b0;
+            pushing_u        <= 1'b0;
+            u_w32_reg        <= 32'd0;
+            pushing_l        <= 1'b0;
+            l_phase          <= 2'd0;
+            l_rem16_q        <= 16'd0;
+            host_load_start  <= 1'b0;
             w_load_grp       <= 1'b0;
             w_u48_q          <= 48'd0;
             w_grp_off        <= 7'd2;
@@ -245,10 +307,11 @@ module cmd_parser (
             pending_dec_char <= 8'd0;
             has_pending_dec  <= 1'b0;
         end else begin
-            tx_valid      <= 1'b0;
-            soft_rst      <= 1'b0;
-            marquee_valid <= 1'b0;
-            stft_valid    <= 1'b0;
+            tx_valid        <= 1'b0;
+            soft_rst        <= 1'b0;
+            marquee_valid   <= 1'b0;
+            stft_valid      <= 1'b0;
+            host_load_start <= 1'b0;
 
             // Advance registered PCM valid/ready stream into cw_stft_agc
             if (pushing_a && pcm_ready) begin
@@ -268,6 +331,30 @@ module cmd_parser (
                         end
                     end else begin
                         w_sub3 <= w_sub3 + 2'd1;
+                    end
+                end
+            end else if (pushing_u && host_word_ready) begin
+                pushing_u <= 1'b0;
+            end else if (pushing_l) begin
+                if (w_load_grp) begin
+                    w_u48_q    <= comb_b64_u48;
+                    w_load_grp <= 1'b0;
+                end else if (host_word_ready) begin
+                    if (l_phase == 2'd0) begin
+                        l_rem16_q  <= {w_u48_q[7:0], w_u48_q[15:8]};
+                        w_grp_off  <= w_grp_off + 7'd8;
+                        l_phase    <= 2'd1;
+                        w_load_grp <= 1'b1;
+                    end else if (l_phase == 2'd1) begin
+                        l_phase <= 2'd2;
+                    end else begin
+                        if (w_grp_off + 7'd24 <= w_end_off) begin
+                            w_grp_off  <= w_grp_off + 7'd8;
+                            l_phase    <= 2'd0;
+                            w_load_grp <= 1'b1;
+                        end else begin
+                            pushing_l <= 1'b0;
+                        end
                     end
                 end
             end
@@ -413,7 +500,15 @@ module cmd_parser (
                             end
 
                             "F", "f": begin
-                                if (line_len >= 7'd34) begin
+                                if (!model_ready) begin
+                                    resp_buf[0]  <= "E";
+                                    resp_buf[1]  <= "R";
+                                    resp_buf[2]  <= "R";
+                                    resp_buf[3]  <= 8'h0A;
+                                    resp_len     <= 7'd4;
+                                    resp_idx     <= 7'd0;
+                                    sending_resp <= 1'b1;
+                                end else if (line_len >= 7'd34) begin
                                     stft_vec_lo     <= comb_stft_lo;
                                     stft_vec_hi     <= comb_stft_hi;
                                     stft_valid      <= 1'b1;
@@ -425,7 +520,7 @@ module cmd_parser (
 
                             "S", "s": begin
                                 // Quiet STFT frame (no F_OK reply)
-                                if (line_len >= 7'd34) begin
+                                if (model_ready && (line_len >= 7'd34)) begin
                                     stft_vec_lo     <= comb_stft_lo;
                                     stft_vec_hi     <= comb_stft_hi;
                                     stft_valid      <= 1'b1;
@@ -434,7 +529,7 @@ module cmd_parser (
                             end
 
                             "A", "a": begin
-                                if (line_len >= 7'd6) begin
+                                if (model_ready && (line_len >= 7'd6)) begin
                                     a_pcm_reg <= comb_a_pcm;
                                     pushing_a <= 1'b1;
                                 end
@@ -442,12 +537,82 @@ module cmd_parser (
 
                             "W", "w": begin
                                 // "W <8*N Base64>" -> >= 10 bytes ("W " + 8)
-                                if (line_len >= 7'd10) begin
+                                if (model_ready && (line_len >= 7'd10)) begin
                                     w_grp_off  <= 7'd2;
                                     w_end_off  <= line_len;
                                     w_sub3     <= 2'd0;
                                     w_load_grp <= 1'b1;
                                     pushing_w  <= 1'b1;
+                                end
+                            end
+
+                            "Q", "q": begin
+                                resp_buf[0]  <= "S";
+                                resp_buf[1]  <= "T";
+                                resp_buf[2]  <= "A";
+                                resp_buf[3]  <= "T";
+                                resp_buf[4]  <= " ";
+                                resp_buf[5]  <= model_ready ? "1" : "0";
+                                resp_buf[6]  <= sdram_init_done ? "1" : "0";
+                                resp_buf[7]  <= " ";
+                                resp_buf[8]  <= nibble_to_hex(
+                                    model_hash[31:28]
+                                );
+                                resp_buf[9]  <= nibble_to_hex(
+                                    model_hash[27:24]
+                                );
+                                resp_buf[10] <= nibble_to_hex(
+                                    model_hash[23:20]
+                                );
+                                resp_buf[11] <= nibble_to_hex(
+                                    model_hash[19:16]
+                                );
+                                resp_buf[12] <= nibble_to_hex(
+                                    model_hash[15:12]
+                                );
+                                resp_buf[13] <= nibble_to_hex(
+                                    model_hash[11:8]
+                                );
+                                resp_buf[14] <= nibble_to_hex(
+                                    model_hash[7:4]
+                                );
+                                resp_buf[15] <= nibble_to_hex(
+                                    model_hash[3:0]
+                                );
+                                resp_buf[16] <= 8'h0A;
+                                resp_len     <= 7'd17;
+                                resp_idx     <= 7'd0;
+                                sending_resp <= 1'b1;
+                            end
+
+                            "B", "b": begin
+                                soft_rst        <= 1'b1;
+                                host_load_start <= 1'b1;
+                                resp_buf[0]     <= "O";
+                                resp_buf[1]     <= "K";
+                                resp_buf[2]     <= " ";
+                                resp_buf[3]     <= "B";
+                                resp_buf[4]     <= 8'h0A;
+                                resp_len        <= 7'd5;
+                                resp_idx        <= 7'd0;
+                                sending_resp    <= 1'b1;
+                            end
+
+                            "U", "u": begin
+                                if (line_len >= 7'd10) begin
+                                    u_w32_reg <= comb_u_w32;
+                                    pushing_u <= 1'b1;
+                                end
+                            end
+
+                            "L", "l": begin
+                                // "L <16*N Base64>" -> >= 18 bytes ("L " + 16)
+                                if (line_len >= 7'd18) begin
+                                    w_grp_off  <= 7'd2;
+                                    w_end_off  <= line_len;
+                                    l_phase    <= 2'd0;
+                                    w_load_grp <= 1'b1;
+                                    pushing_l  <= 1'b1;
                                 end
                             end
 

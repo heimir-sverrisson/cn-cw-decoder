@@ -23,9 +23,9 @@ module rfft256_hann (
     // -----------------------------------------------------------------------
     // 1. 128-Sample PCM Circular Ring Buffer & Hann / Twiddle Synchronous ROMs
     // -----------------------------------------------------------------------
-    (* ramstyle = "M9K" *) logic signed [15:0] pcm_ring    [0:127];
-    (* ramstyle = "M9K" *) logic [15:0]        hann_rom    [0:127];
-    (* ramstyle = "M9K" *) logic [31:0]        twiddle_rom [0:255];
+    (* ramstyle = "M9K" *)   logic signed [15:0] pcm_ring    [0:127];
+    (* ramstyle = "logic" *) logic [15:0]        hann_rom    [0:127];
+    (* ramstyle = "logic" *) logic [31:0]        twiddle_rom [0:255];
 
     initial begin
         hann_rom[  0] = 16'h0000; hann_rom[  1] = 16'h0014; hann_rom[  2] = 16'h0050; hann_rom[  3] = 16'h00B4;

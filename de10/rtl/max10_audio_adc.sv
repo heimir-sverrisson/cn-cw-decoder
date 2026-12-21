@@ -42,6 +42,10 @@ module max10_audio_adc #(
     ,
     input  logic [11:0]        sim_adc_code,
     output logic               sim_adc_strobe
+`else
+    ,
+    input  logic               adc_pll_clk,
+    input  logic               adc_pll_locked
 `endif
 );
     // CMD_DIV must be >= 20: the FIR MAC (~67 cycles) has to finish before
@@ -99,45 +103,15 @@ module max10_audio_adc #(
         end
     end
 `else
-    logic [4:0] pll_clk;
-    logic       pll_locked_raw;
-    logic       resp_valid;
-    logic [4:0] resp_channel;
+    logic        resp_valid;
+    logic [4:0]  resp_channel;
     logic [11:0] resp_data;
-    logic       resp_sop_unused;
-    logic       resp_eop_unused;
-
-    altpll #(
-        .bandwidth_type          ("AUTO"),
-        .clk0_divide_by          (5),
-        .clk0_duty_cycle         (50),
-        .clk0_multiply_by        (1),
-        .clk0_phase_shift        ("0"),
-        .compensate_clock        ("CLK0"),
-        .inclk0_input_frequency  (20000),
-        .intended_device_family  ("MAX 10"),
-        .lpm_hint                ("CBX_MODULE_PREFIX=adc_pll"),
-        .lpm_type                ("altpll"),
-        .operation_mode          ("NORMAL"),
-        .pll_type                ("AUTO"),
-        .port_areset             ("PORT_UNUSED"),
-        .port_inclk0             ("PORT_USED"),
-        .port_locked             ("PORT_USED"),
-        .port_clk0               ("PORT_USED"),
-        .port_clk1               ("PORT_UNUSED"),
-        .port_clk2               ("PORT_UNUSED"),
-        .port_clk3               ("PORT_UNUSED"),
-        .port_clk4               ("PORT_UNUSED"),
-        .width_clock             (5)
-    ) u_adc_pll (
-        .inclk  ({1'b0, clk_50}),
-        .clk    (pll_clk),
-        .locked (pll_locked_raw)
-    );
+    logic        resp_sop_unused;
+    logic        resp_eop_unused;
 
     adc_a0 u_adc (
-        .adc_pll_clock_clk      (pll_clk[0]),
-        .adc_pll_locked_export  (pll_locked_raw),
+        .adc_pll_clock_clk      (adc_pll_clk),
+        .adc_pll_locked_export  (adc_pll_locked),
         .clock_clk              (clk),
         .reset_sink_reset_n     (rst_n),
         .command_valid          (cmd_pend),
@@ -154,7 +128,7 @@ module max10_audio_adc #(
 
     logic [1:0] lock_sync;
     always_ff @(posedge clk) begin
-        lock_sync <= {lock_sync[0], pll_locked_raw};
+        lock_sync <= {lock_sync[0], adc_pll_locked};
     end
     assign pll_locked = lock_sync[1];
 
@@ -167,7 +141,7 @@ module max10_audio_adc #(
             raw_code  <= resp_data;
         end
     end
-    wire _unused_ip = &{1'b0, resp_sop_unused, resp_eop_unused, pll_clk[4:1]};
+    wire _unused_ip = &{1'b0, clk_50, resp_sop_unused, resp_eop_unused};
 `endif
 
     // ADC heartbeat: toggles every 2^14 raw samples (~12 Hz at 200 kHz)

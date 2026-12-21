@@ -7,7 +7,7 @@ module vga_font_8x16 (
     input  logic [3:0] row_idx,
     output logic [7:0] glyph_bits
 );
-    (* ramstyle = "M9K" *) logic [7:0] font_rom [0:2047];
+    (* ramstyle = "logic" *) logic [7:0] font_rom [0:2047];
 
     initial begin
         // 0x00 (0x00)

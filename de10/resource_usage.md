@@ -1,43 +1,45 @@
 # DE10-Lite (`Intel MAX 10 10M50DAF484C7G`) Resource Utilization Report
 
-**Project**: Standalone Causal CW Morse Neural Decoder (Phases F1–F5 Complete)  
-**Board**: Terasic DE10-Lite  
+**Project**: Standalone Causal `C = 128` CW Morse Neural Decoder (Phases F1–F5 & C1–C4 Complete)  
+**Board**: Terasic DE10-Lite (`64 MB` ISSI `IS42S16320D-7TL` SDRAM)  
 **FPGA Device**: Intel MAX 10 `10M50DAF484C7G` (`484-pin FBGA`, Speed Grade `C7`)  
-**Toolchain**: Quartus Prime `23.1std.0 Build 991 Lite Edition` (Final Post-Fit & Sign-Off STA Models)  
+**Toolchain**: Quartus Prime `23.1std.0 Build 991 Lite Edition` (Final Post-Fit & Multi-Corner Sign-Off STA)  
 **Source Reports**: `de10/output_files/top.fit.rpt`, `top.sta.rpt`, `top.flow.rpt`, `top.asm.rpt`
 
 ---
 
 ## 1. Executive Summary
 
-The complete standalone CW decoder—comprising the **MAX 10 Modular ADC + 200 kHz → 8 kHz CIC/64-tap Kaiser FIR decimator**, **256-point causal Radix-2 RFFT + Log-EMA AGC**, **30-layer 8-lane `INT8` (`W8A8`) dilated TCN + greedy CTC decoder**, **640×480 @ 60 Hz VGA spectrum scope & 80×26 scrolling terminal**, **6-digit 7-segment marquee**, and **USB-Blaster JTAG-UART streaming link**—fits comfortably inside the MAX 10 FPGA **without touching external SDRAM**.
+The DE10-Lite hardware decoder now runs the **full `C = 128`, 8-block, 34-layer `INT8` (`W8A8`) `CausalCwTcn` (`294,200` trainable / `289,976` BN-folded parameters, `16.34 s` causal receptive field, `3.16%` streaming CER)** alongside the **MAX 10 Modular ADC + `200 kHz → 8 kHz` CIC/64-tap Kaiser FIR decimator**, **256-point causal Radix-2 RFFT + Log-EMA AGC**, **`100 MHz` 64-bit burst SDRAM controller & sequential weight prefetcher**, **power-on UFM flash boot loader**, **`640×480 @ 60 Hz` VGA spectrum scope & `80×26` terminal**, **6-digit 7-segment marquee**, and **USB-Blaster JTAG-UART streaming & hot-reload link**.
+
+By storing the unified `"CW12"` neural model image (`313.45 KiB`) in **MAX 10 User Flash Memory (`UFM`)** under `"SINGLE IMAGE"` (zero-ERAM) mode and auto-copying weights into **SDRAM Bank 0 (`279.0 KiB`)** and biases/multipliers/descriptors into **on-chip M9K SRAM (`52` M9Ks)** at power-on (`< 20 ms`), M9K block utilization drops from `92.86%` (`C = 64`) down to **`38.46%` (`70 / 182` M9Ks)** while operating 100% standalone from `.pof` flash with no host PC required.
 
 | Resource Category | Used | Available | Utilization | Free / Remaining | Status |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| **FPGA Logic Elements (LEs)** | `19,198` | `49,760` | **38.58%** | `30,562` (`61.42%`) | Ample logic headroom |
-| **Dedicated Logic Registers** | `7,956` | `49,760` | **15.99%** | `41,804` (`84.01%`) | Light register pressure |
-| **M9K SRAM Blocks (`9 Kb` each)** | `169` | `182` | **92.86%** | `13` (`7.14%`) | Primary capacity anchor |
-| **Logical Block Memory Payload** | `1,311,840 bits` (`160.1 KiB`) | `1,677,312 bits` (`204.8 KiB`) | **78.21%** | `365,472 bits` | High packing efficiency |
+| **FPGA Logic Elements (LEs)** | `31,036` | `49,760` | **62.37%** | `18,724` (`37.63%`) | Comfortable logic margin |
+| **Dedicated Logic Registers** | `13,429` (+`65` I/O) | `49,760` | **26.99%** | `36,331` (`73.01%`) | Light register pressure |
+| **M9K SRAM Blocks (`9 Kb` each)** | `70` | `182` | **38.46%** | `112` (`61.54%`) | `112` M9Ks freed via SDRAM |
+| **Logical Block Memory Payload** | `505,728 bits` (`61.7 KiB`) | `1,677,312 bits` (`204.8 KiB`) | **30.15%** | `1,171,584 bits` | Zero ERAM init required |
+| **User Flash Memory (`UFM`)** | `313.45 KiB` (`1 / 1` block) | `448.00 KiB` (`114,688 × 32b`) | **69.97%** | `134.55 KiB` (`30.03%`) | Standalone `"CW12"` boot image |
 | **DSP `9×9` Multiplier Elements** | `48` (`24` `18×18` blocks) | `288` (`144` `18×18` blocks) | **16.67%** | `240` (`120` `18×18` blocks) | >83% DSP capacity free |
 | **On-Die 12-Bit SAR ADC Blocks** | `1` (`ADC1`, Ch. 1 / `A0`) | `2` (`ADC1`, `ADC2`) | **50.00%** | `1` block + `15` analog inputs | `A1..A5` & `ADC2` free |
-| **Phase-Locked Loops (PLLs)** | `1` (`10 MHz` ADC clock) | `4` | **25.00%** | `3` PLLs | `75%` free |
-| **Global Clock Networks** | `3` | `20` | **15.00%** | `17` networks | `85%` free |
-| **FPGA User I/O Pins** | `85` | `360` | **23.61%** | `275` pins (`76.39%`) | All GPIO/Arduino I/O free |
-| **User Flash Memory (UFM)** | `0` (CFM holds ERAM `.pof`) | `1` | **0.00%** | `1` UFM interface | Runtime UFM unused |
-| **Onboard External SDRAM** | `0 MB` | `64 MB` (`32M × 16-bit`) | **0.00%** | `64 MB` (`100.00%`) | Completely unused |
+| **Phase-Locked Loops (PLLs)** | `1` (`PLL_1`: `10` & `100 MHz`) | `4` | **25.00%** | `3` PLLs | Single `500 MHz`-VCO PLL |
+| **Global Clock Networks** | `7` | `20` | **35.00%** | `13` networks | `65%` free |
+| **FPGA User I/O Pins** | `124` (`85` UI + `39` SDRAM) | `360` | **34.44%** | `236` pins (`65.56%`) | All GPIO/Arduino I/O free |
+| **Onboard External SDRAM** | `535.0 KiB` (`0.52 MiB`) | `64 MB` (`65,536 KiB`) | **0.82%** | `63.48 MB` (`99.18%`) | Bank 0 weights + Bank 1 arena |
 
 ```mermaid
 xychart-beta
-    title "MAX 10 (10M50DAF484C7G) & DE10-Lite Resource Utilization (%)"
-    x-axis ["M9K Blocks", "Mem Bits", "ADC Blocks", "LABs", "Logic (LEs)", "PLLs", "User I/O", "DSP Mults", "Registers", "Global Clks", "Ext SDRAM"]
+    title "MAX 10 (10M50DAF484C7G) & DE10-Lite C=128 Resource Utilization (%)"
+    x-axis ["LABs", "UFM Payload", "Logic (LEs)", "ADC Blocks", "M9K Blocks", "Global Clks", "User I/O", "Mem Bits", "Registers", "PLLs", "DSP Mults", "Ext SDRAM"]
     y-axis "Utilization (%)" 0 --> 100
-    bar [92.9, 78.2, 50.0, 51.2, 38.6, 25.0, 23.6, 16.7, 16.0, 15.0, 0.0]
+    bar [75.7, 70.0, 62.4, 50.0, 38.5, 35.0, 34.4, 30.2, 27.0, 25.0, 16.7, 0.8]
 ```
 
 ### Key Takeaways
-1. **100% On-Chip Memory Architecture (`92.9%` M9K, `0%` SDRAM)**: By packing the `C = 64`, 7-block TCN weights (`68.5 KB`), biases/multipliers, and the `1,017`-frame (`8.15 s`) causal receptive-field delay arena into unified power-of-two M9K arrays, the entire neural decoder runs out of deterministic single-cycle on-chip SRAM while leaving all **`64 MB` of onboard SDRAM untouched**.
-2. **Low Arithmetic & Logic Density (`38.6%` LEs, `16.7%` DSPs, `16.2%` Avg. Routing)**: Over **61% of logic elements** and **83% of hardware multipliers** remain available.
-3. **Wide Timing & Compute Margin**: At the `25.0 MHz` core clock (`40.0 ns` period), worst-case `85 °C` slow-corner `Fmax` is **`43.89 MHz`** (`+17.218 ns` setup slack), and each `8.0 ms` audio hop (`200,000` clock cycles) is processed in **`~11,500` cycles (`0.46 ms`, ~5.8% NPU duty cycle — >17× real-time speed)**.
+1. **4× Larger Neural Model (`294k` Params, `16.34 s` RF, `3.16%` CER)**: Doubling channel width from `C = 64` to `C = 128` and adding dilation `d = 128` (`8` blocks / `34` conv layers) reduces overall quantized streaming CER by **42% relatively (`5.45% → 3.16%`)** and cuts slow `5–12 WPM` Morse error by **`4.06×` (`40.76% → 10.05%`)**.
+2. **Zero-ERAM Standalone `.pof` Boot (`70.0%` UFM, `38.5%` M9K, `0.82%` SDRAM)**: Mapping the four tiny constant DSP/font tables (~`3.4 KiB`) to LUT logic eliminates Quartus ERAM flash partitioning, unlocking the full **`448 KiB` MAX 10 UFM** for the `313.45 KiB` `"CW12"` weight/bias/descriptor image while freeing **`112` on-chip M9K blocks**.
+3. **Full Sign-Off Timing Closure (`0.000 ns` TNS Across All Corners)**: Unified `PLL_1` (`500 MHz` VCO) drives `ADC1` (`10 MHz` on `C0`), internal `clk_sdram` (`100 MHz`, **`109.75 MHz` worst-case `85 °C` Fmax**, `+0.888 ns` setup slack), and external `dram_clk` (`100 MHz` `-3.0 ns`, `+3.733 ns` setup / `+2.569 ns` hold slack), while `clk_25` achieves **`40.61 MHz` `85 °C` Fmax** (`+15.377 ns` setup slack) and completes all `285,696` MACs/frame in **`4.70 ms` (`58.8%` of the `8.00 ms` hop)**.
 
 ---
 
@@ -49,45 +51,47 @@ All figures below come directly from the Quartus Fitter (`top.fit.rpt` → *Fitt
 
 | Silicon Resource | Used | Available | % Used | Remaining | Notes |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| **Total Logic Elements (LEs)** | `19,198` | `49,760` | `38.58%` | `30,562` | `49,760` physical LEs in `10M50` (`50K` nominal class) |
-| ↳ Combinational with no register | `11,242` | — | `22.59%` | — | Pure LUT logic |
-| ↳ Combinational with a register | `5,650` | — | `11.35%` | — | Packed LUT + flip-flop in single LE |
-| ↳ Register-only LEs | `2,306` | — | `4.63%` | — | Pipeline / shift registers without LUT |
-| **Total Combinational Functions** | `16,892` | `49,760` | `33.95%` | `32,868` | `10,244` 4-LUT, `5,051` 3-LUT, `1,597` ≤2-LUT |
-| ↳ Normal LUT mode | `13,945` | — | `28.02%` | — | General boolean logic & multiplexers |
-| ↳ Arithmetic LUT mode | `2,947` | — | `5.92%` | — | Carry-chain adders, accumulators, counters |
-| **Total Registers** | `7,956` | `51,509` | `15.45%` | `43,553` | Excludes internal M9K & DSP pipeline regs |
-| ↳ Dedicated logic registers | `7,956` | `49,760` | `15.99%` | `41,804` | Core fabric flip-flops |
-| ↳ I/O cell fast registers | `0` | `1,749` | `0.00%` | `1,749` | All I/O registers unused |
-| **Logic Array Blocks (LABs)** | `1,592` | `3,110` | `51.19%` | `1,518` | Partially or completely occupied `16-LE` LABs |
-| **Interconnect Routing (Average)** | — | — | `16.2%` | `83.8%` | `15.6%` horizontal / `17.0%` vertical |
-| **Interconnect Routing (Peak)** | — | — | `50.5%` | `49.5%` | `48.6%` horizontal / `53.1%` vertical (zero congestion) |
+| **Total Logic Elements (LEs)** | `31,036` | `49,760` | `62.37%` | `18,724` | `+11,838` LEs vs. `C = 64` (`128 B` vector regs + SDRAM + UFM) |
+| ↳ Combinational with no register | `17,607` | — | `35.38%` | — | Pure LUT logic (incl. LUT-mapped font/Hann/twiddle/FIR tables) |
+| ↳ Combinational with a register | `9,348` | — | `18.79%` | — | Packed LUT + flip-flop in single LE |
+| ↳ Register-only LEs | `4,081` | — | `8.20%` | — | Activation buffers & pipeline registers without LUT |
+| **Total Combinational Functions** | `26,955` | `49,760` | `54.17%` | `22,805` | `18,459` 4-LUT, `5,453` 3-LUT, `3,043` ≤2-LUT |
+| ↳ Normal LUT mode | `23,688` | — | `47.60%` | — | General boolean logic, muxes & LUT ROMs |
+| ↳ Arithmetic LUT mode | `3,267` | — | `6.57%` | — | Carry-chain adders, accumulators, counters |
+| **Total Registers** | `13,494` | `51,509` | `26.20%` | `38,015` | Excludes internal M9K & DSP pipeline regs |
+| ↳ Dedicated logic registers | `13,429` | `49,760` | `26.99%` | `36,331` | Core fabric flip-flops (`3× 128 B` ping-pong vectors, etc.) |
+| ↳ I/O cell fast registers | `65` | `1,749` | `3.72%` | `1,684` | `FAST_OUTPUT` / `FAST_INPUT` / `FAST_OE` on `dram_*` pins |
+| **Logic Array Blocks (LABs)** | `2,355` | `3,110` | `75.72%` | `755` | Partially or completely occupied `16-LE` LABs |
+| **Interconnect Routing (Average)** | — | — | `24.7%` | `75.3%` | `23.7%` horizontal / `26.2%` vertical |
+| **Interconnect Routing (Peak)** | — | — | `59.4%` | `40.6%` | `58.5%` horizontal / `62.9%` vertical (uncongested) |
 
-### 2.2 Memory, DSP & Mixed-Signal / System Hard Blocks
+### 2.2 Memory, Flash, DSP & Mixed-Signal / System Hard Blocks
 
 | Hard IP / Memory Block | Used | Available | % Used | Remaining | Notes |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| **M9K Block RAMs** | `169` | `182` | `92.86%` | `13` | `9,216` raw bits (`1,024 B` non-parity) per M9K |
-| **Logical Block Memory Bits** | `1,311,840` | `1,677,312` | `78.21%` | `365,472` | `160.14 KiB` active RAM/ROM payload |
-| **Physical Implementation Bits** | `1,557,504` | `1,677,312` | `92.86%` | `119,808` | `169 × 9,216` physical bits allocated |
+| **M9K Block RAMs** | `70` | `182` | `38.46%` | `112` | `9,216` raw bits (`1,024 B` non-parity) per M9K |
+| **Logical Block Memory Bits** | `505,728` | `1,677,312` | `30.15%` | `1,171,584` | `61.73 KiB` active on-chip SRAM payload (`0` ERAM bits) |
+| **Physical Implementation Bits** | `645,120` | `1,677,312` | `38.46%` | `1,032,192` | `70 × 9,216` physical bits allocated |
+| **User Flash Memory (`UFM`)** | `1` (`80,244 × 32b`) | `1` (`114,688 × 32b`) | `69.97%` payload | `34,444 × 32b` (`134.6 KiB`) | `"SINGLE IMAGE"` mode (`448.0 KiB` contiguous UFM) |
 | **Embedded `18×18` DSP Blocks** | `24` | `144` | `16.67%` | `120` | Configured as `19 × 18×18` + `10 × 9×9` multipliers |
-| **Embedded `9-bit` DSP Elements** | `48` | `288` | `16.67%` | `240` | `2` `9-bit` elements per `18×18` DSP block |
+| **Embedded `9-bit` DSP Elements** | `48` | `288` | `16.67%` | `240` | Identical multiplier count to `C = 64` (8-lane MAC reused) |
 | **12-Bit 1 MSPS SAR ADC Blocks** | `1` | `2` | `50.00%` | `1` | `ADC1` Ch. 1 (`PIN_F5` / Arduino `A0`) @ `200 kSPS` |
-| **Analog PLLs** | `1` | `4` | `25.00%` | `3` | `PLL_1`: `50 MHz → 10 MHz` Modular ADC clock |
-| **Global Clock Networks (`GCLK`)** | `3` | `20` | `15.00%` | `17` | `clk_50`, `clk_25`, `altera_reserved_tck` |
+| **Analog PLLs** | `1` | `4` | `25.00%` | `3` | Unified `PLL_1` (`500 MHz` VCO): `10 MHz` ADC + `2× 100 MHz` SDRAM |
+| **Global Clock Networks (`GCLK`)** | `7` | `20` | `35.00%**` | `13` | `clk_50`, `clk_25`, `3× PLL_1`, `TCK`, `rst` |
 | **JTAG TAP Controller (`sld_hub`)** | `1` | `1` | `100.00%` | `0` | Multiplexes programming & `jtag_uart` over USB |
-| **On-Chip Flash (`CFM` / `UFM`)** | `CFM` (`0` `UFM`) | `1,376 Kb` `UFM+CFM` | `Single Image + ERAM` | `1` `UFM` block | Stores standalone `.pof` bitstream + M9K ROM init |
 | **CRC / Remote Update / Int. Osc.** | `0` | `1` each | `0.00%` | `1` each | Unused hard system primitives |
 
-### 2.3 Planned Budget vs. Actual Post-Fit Silicon Usage
+### 2.3 `C = 64` (Phase F5) vs. `C = 128` (Phase C4) Post-Fit Silicon Comparison
 
-Compared to the initial Phase F1–F3 architectural estimate in `de10/fpga_plan.md` (which omitted VGA, the `8 KiB` JTAG-UART burst FIFO, and the Phase F5 on-die ADC decimator), the final Phase F5 build adds three major capabilities while staying well inside every silicon ceiling:
-
-| Metric | Initial Pre-RTL Budget (No VGA / No ADC) | Final Phase F5 Post-Fit (`top.fit.rpt`) | Delta & Reason |
+| Metric | Phase F5 (`C = 64`, M9K-Only) | Phase C4 (`C = 128`, SDRAM + UFM) | Delta & Architectural Driver |
 | :--- | ---: | ---: | :--- |
-| **M9K Blocks** | `156 / 182` (`85.7%`) | **`169 / 182` (`92.9%`)** | `+13` M9Ks (`+8` for `8 KiB` JTAG RX FIFO, `+5` for VGA console, `+3` for ADC FIR/FIFO, `+3` descriptor ROM width, `−6` saved in STFT/scratchpad) |
-| **`18×18` DSP Blocks** | `13 / 144` (`9.0%`) | **`24 / 144` (`16.7%`)** | `+11` blocks (`4` in ADC FIR/gain, `13` in 256-pt RFFT + AGC, `7` in 8-lane TCN MAC + requant) |
-| **Logic Elements** | `~5,850 / 49,760` (`11.8%`) | **`19,198 / 49,760` (`38.6%`)** | Register-resident TCN ping-pong buffers, pipelined ASCII hex `cmd_parser`, `640×480` VGA scope/terminal, and 4th-order CIC + FIR ADC chain |
+| **BN-Folded Parameters** | `70,392` (`8.15 s` RF) | **`289,976` (`16.34 s` RF)** | **`+4.12×` parameters**, **`2.00×` receptive field**, **`3.16%` CER** |
+| **M9K Blocks** | `169 / 182` (`92.86%`) | **`70 / 182` (`38.46%`)** | **`−99` M9Ks (`−58.6%`)**; weights & delay arena moved to SDRAM |
+| **Logic Elements (LEs)** | `19,198 / 49,760` (`38.58%`) | **`31,036 / 49,760` (`62.37%`)** | `+11,838` LEs (`16×64b` TCN vector regs, `sdram_ctrl_64b`, `ufm_weight_loader`, LUT ROMs, JTAG loader) |
+| **`18×18` DSP Blocks** | `24 / 144` (`16.67%`) | **`24 / 144` (`16.67%`)** | **`+0` DSPs** (same 8-lane `INT8×INT8` MAC time-multiplexed across 34 layers) |
+| **Analog PLLs** | `1 / 4` (`25.00%`) | **`1 / 4` (`25.00%`)** | **`+0` PLLs** (`10 MHz` ADC + `2× 100 MHz` SDRAM consolidated on `PLL_1`) |
+| **MAX 10 UFM Payload** | `0 / 64 KiB` (ERAM in CFM) | **`313.5 / 448.0 KiB` (`70.0%`)** | Zero-ERAM `"SINGLE IMAGE"` unlocks full `448 KiB` UFM for standalone boot |
+| **External SDRAM Used** | `0 / 64 MB` (`0.00%`) | **`535.0 KiB / 64 MB` (`0.82%`)** | `279.0 KiB` Bank 0 weights + `256.0 KiB` Bank 1 circular delay arena |
 
 ---
 
@@ -97,64 +101,64 @@ Extracted from `top.fit.rpt` → *Fitter Resource Utilization by Entity*:
 
 | Hierarchy Module (`Instance`) | Role in Pipeline | Logic Elements | % of Chip LEs | Dedicated Registers | Memory Bits | Physical M9Ks | DSP `9-bit` Elem. (`9×9` / `18×18`) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`cw_tcn_core`** (`u_tcn_core`) | 30-layer `C=64` `INT8` TCN + 8-lane MAC + CTC | **`9,790`** | `19.67%` | `3,887` | `1,183,200` | **`148`** (`81.3%`) | **`14`** (`8` / `3`) |
-| ↳ `tcn_roms` (`u_roms`) | Weight (`68.5 KB`), Bias, Mult & Layer Desc ROMs | `65` | `0.13%` | `1` | `658,912` | `84` | `0` |
-| ↳ `tcn_fifo_arena` (`u_arena`) | `1,024 × 64 B` (`64 KiB`) circular causal delay RAM | `1` | `<0.01%` | `1` | `524,288` | `64` | `0` |
-| ↳ `tcn_mac8_engine` (`u_mac8`) | 8-lane `INT8×INT8` MAC + dyadic shift-clamp | `1,520` | `3.05%` | `201` | `0` | `0` | `14` (`8` / `3`) |
+| **`cw_tcn_core`** (`u_tcn_core`) | 34-layer `C=128` `INT8` TCN + 8-lane MAC + CTC | **`15,630`** | `31.41%` | `7,939` | `400,768` | **`52`** (`28.6%`) | **`14`** (`8` / `3`) |
+| ↳ `tcn_roms` (`u_roms`) | Dual-port `8,192`-deep Bias/Mult & `64`-deep Desc RAMs | `0` | `0.00%` | `0` | `400,768` | `52` | `0` |
+| ↳ `tcn_mac8_engine` (`u_mac8`) | 8-lane `INT8×INT8` MAC + dyadic shift-clamp | `1,533` | `3.08%` | `201` | `0` | `0` | `14` (`8` / `3`) |
 | ↳ `ctc_greedy_decoder` (`u_ctc`) | 56-way `INT16` argmax + blank/repeat collapse | `114` | `0.23%` | `39` | `0` | `0` | `0` |
-| ↳ Sequencer & ping-pong regs | 30-layer micro-sequencer & activation scratchpad | `8,090` | `16.26%` | `3,645` | `0` | `0` | `0` |
-| **`cmd_parser`** (`u_parser`) | JTAG-UART ASCII command parser (`P/R/M/S/A/W/Q`) | **`3,615`** | `7.26%` | `1,419` | `0` | **`0`** (`0.0%`) | **`0`** |
-| **`cw_stft_agc`** (`u_stft_agc`) | `8 kHz` 128-pt Hann + 256-pt RFFT + Log-EMA AGC | **`2,323`** | `4.67%` | `1,141` | `12,288` | **`3`** (`1.6%`) | **`26`** (`2` / `12`) |
-| ↳ `log_ema_agc` (`u_agc`) | `10·log10` LUT, 16-bin bitonic sort, causal EMA | `1,729` | `3.47%` | `847` | `0` | `0` | `6` (`0` / `3`) |
-| ↳ `rfft256_hann` (`u_rfft`) | Sliding PCM ring, Hann window, Radix-2 RFFT | `592` | `1.19%` | `294` | `12,288` | `3` | `20` (`2` / `9`) |
-| **`vga_cw_console`** (`u_vga`) | `640×480@60Hz` 16-bin spectrum scope + `80×26` TTY | **`1,418`** | `2.85%` | `442` | `31,232` | **`5`** (`2.7%`) | **`0`** |
-| **`max10_audio_adc`** (`u_audio_adc`) | `10 MHz` PLL + Modular ADC + CIC/FIR `200k→8k` | **`1,083`** | `2.18%` | `684` | `10,880` | **`3`** (`1.6%`) | **`8`** (`0` / `4`) |
-| ↳ `adc_a0` (`u_adc`) | Altera Modular ADC control core (`ADC1` Ch. 1) | `111` | `0.22%` | `68` | `0` | `0` | `0` |
-| ↳ CIC + 64-tap FIR + DC/Gain/FIFO | `÷5` 4th-order CIC, `÷5` Kaiser FIR, 512-word FIFO | `972` | `1.95%` | `616` | `10,880` | `3` | `8` (`0` / `4`) |
-| **`hex_marquee`** (`u_marquee`) | 6-digit 7-segment scrolling CW character ticker | **`383`** | `0.77%` | `48` | `0` | **`0`** (`0.0%`) | **`0`** |
-| **`jtag_uart_link`** (`u_link`) | `alt_jtag_atlantic` + `8 KiB` RX / `1 KiB` TX FIFOs | **`325`** | `0.65%` | `224` | `74,240` | **`10`** (`5.5%`) | **`0`** |
-| **`sld_hub`** (`auto_hub`) | Quartus JTAG System-Level Debug hub fabric | **`134`** | `0.27%` | `75` | `0` | **`0`** (`0.0%`) | **`0`** |
-| **`top` Glue Logic** (`top`) | `25 MHz` clock divider, `SW[0]` mux, LED views | **`135`** | `0.27%` | `36` | `0` | **`0`** (`0.0%`) | **`0`** |
-| **Total Post-Fit Design** *(1)* | **Complete Standalone DE10-Lite CW Decoder** | **`19,198`** | **`38.58%`** | **`7,956`** | **`1,311,840`** | **`169`** (`92.86%`) | **`48`** (`10` / `19`) |
+| ↳ Sequencer & `128 B` vector regs | 34-layer micro-sequencer & `3× 128 B` activation regs | `13,983` | `28.10%` | `7,699` | `0` | `0` | `0` |
+| **`cmd_parser`** (`u_parser`) | JTAG-UART parser (`P/R/M/F/S/A/W` + `Q/B/L/U` loader) | **`4,013`** | `8.06%` | `1,475` | `0` | **`0`** (`0.0%`) | **`0`** |
+| **`sdram_ctrl_64b`** (`u_sdram_ctrl`) | `100 MHz` `IS42S16320D` controller + `64×64b` prefetch | **`3,590`** | `7.21%` | `565` (+`65` I/O) | `4,096` | **`2`** (`1.1%`) | **`0`** |
+| **`cw_stft_agc`** (`u_stft_agc`) | `8 kHz` 128-pt Hann + 256-pt RFFT + Log-EMA AGC | **`2,884`** | `5.80%` | `1,220` | `2,048` | **`1`** (`0.5%`) | **`26`** (`2` / `12`) |
+| ↳ `log_ema_agc` (`u_agc`) | `10·log10` LUT, 16-bin bitonic sort, causal EMA | `1,716` | `3.45%` | `847` | `0` | `0` | `6` (`0` / `3`) |
+| ↳ `rfft256_hann` (`u_rfft`) | PCM ring (`1` M9K), LUT Hann/twiddles, Radix-2 RFFT | `1,166` | `2.34%` | `373` | `2,048` | `1` | `20` (`2` / `9`) |
+| **`vga_cw_console`** (`u_vga`) | `640×480@60Hz` 16-bin CW scope + `80×26` TTY + LUT font | **`2,154`** | `4.33%` | `450` | `14,848` | **`3`** (`1.6%`) | **`0`** |
+| **`max10_audio_adc`** (`u_audio_adc`) | Modular ADC (`ADC1`) + CIC/64-tap LUT FIR `200k→8k` | **`1,158`** | `2.33%` | `682` | `9,728` | **`2`** (`1.1%`) | **`8`** (`0` / `4`) |
+| **`ufm_weight_loader`** (`u_weight_loader`) | Power-on `ufm_rom` boot copier + `"CW12"` XOR verifier | **`1,033`** | `2.08%` | `713` | `0` (`1` UFM) | **`0`** (`0.0%`) | **`0`** |
+| **`hex_marquee`** (`u_marquee`) | 6-digit 7-segment scrolling CW character ticker | **`377`** | `0.76%` | `48` | `0` | **`0`** (`0.0%`) | **`0`** |
+| **`jtag_uart_link`** (`u_link`) | `alt_jtag_atlantic` + `8 KiB` RX / `1 KiB` TX FIFOs | **`327`** | `0.66%` | `224` | `74,240` | **`10`** (`5.5%`) | **`0`** |
+| **`sld_hub` + `top` + `u_sdram_pll`** | JTAG hub (`135` LEs), `PLL_1`, clock/mux/LEDs (`135` LEs) | **`270`** | `0.54%` | `113` | `0` | **`0`** (`0.0%`) | **`0`** |
+| **Total Post-Fit Design** *(1)* | **Complete Standalone `C=128` DE10-Lite CW Decoder** | **`31,036`** | **`62.37%`** | **`13,429`** (+`65` I/O) | **`505,728`** | **`70`** (`38.46%`) | **`48`** (`10` / `19`) |
 
-*(1) Entity LE sum is `19,206`; the Fitter packs `8` LUT/register pairs across module boundaries, yielding `19,198` physical LEs.*
+*(1) Module LE sum is `31,436`; Quartus packs `400` LUT/register pairs across module boundaries, yielding `31,036` physical LEs.*
 
 ---
 
-## 4. Detailed M9K Block RAM Allocation (`169 / 182` Blocks)
+## 4. Memory Hierarchy Allocation (UFM Flash + External SDRAM + On-Chip M9K)
 
-Each MAX 10 M9K block provides **`9,216` raw bits** (`8,192` data bits = `1 KiB` in `×8`/`×16`/`×32`/`×64` non-parity widths, or `9,216` bits in `×9`/`×18`/`×36` wide modes). Across all 18 memory instances in `top.fit.rpt` → *Fitter RAM Summary*:
+### 4.1 Three-Tier Memory Architecture
+
+| Tier | Physical Medium | Total Capacity | Active Payload | Allocated Footprint | % Used | Stored Tensors & Role |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **Non-Volatile Boot** | MAX 10 Internal `UFM` (`Sectors 1..3`) | `448.00 KiB` (`114,688 × 32b`) | `313.45 KiB` (`80,244 × 32b`) | `313.45 KiB` | **`69.97%`** | Unified `"CW12"` header + weights + biases + mults + descriptors |
+| **External DRAM** | Onboard `IS42S16320D` (`100 MHz` `BL=4`) | `65,536 KiB` (`64.00 MiB`) | `534.00 KiB` | `535.00 KiB` | **`0.82%`** | Bank 0: `35,712 × 64b` weights (`279 KiB`); Bank 1: `2,048 × 128B` arena (`256 KiB`) |
+| **On-Chip SRAM** | MAX 10 `M9K` Dual-Port RAMs (`0` ERAM) | `182` M9Ks (`1,677,312` bits) | `61.73 KiB` (`505,728` bits) | `70` M9Ks | **`38.46%`** | TCN bias/mult/desc tables (`52`), JTAG/VGA/ADC/STFT FIFOs (`16`), SDRAM prefetch (`2`) |
+
+### 4.2 Detailed On-Chip M9K Block RAM Allocation (`70 / 182` Blocks)
+
+Across all **12 block RAM instances** in `top.fit.rpt` → *Fitter RAM Summary* (**zero ROMs / zero ERAM initialization** — all tables are Simple Dual-Port SRAMs populated at boot or runtime):
 
 | Subsystem | Memory Instance | Mode | Organization (`Depth × Width`) | Logical Bits | Physical M9Ks | % of Chip M9Ks |
 | :--- | :--- | :--- | :--- | ---: | ---: | ---: |
-| **TCN Core** | `tcn_roms\|bank0_rom` (`INT8` weights bank 0) | ROM | `8,192 × 64` | `524,288` (`64.0 KiB`) | `64` | `35.16%` |
-| **TCN Core** | `tcn_roms\|bank1_rom` (`INT8` weights bank 1) | ROM | `512 × 64` | `32,768` (`4.0 KiB`) | `4` | `2.20%` |
-| **TCN Core** | `tcn_roms\|bias_rom` (`INT32` folded BN biases) | ROM | `2,048 × 32` | `65,536` (`8.0 KiB`) | `9` *(shared)* | `4.95%` |
-| **TCN Core** | `tcn_roms\|mult_rom` (`INT16` dyadic multipliers) | ROM | `2,048 × 16` | `32,768` (`4.0 KiB`) | `3` net (`5` − `2` shared) *(2)* | `1.65%` |
-| **TCN Core** | `tcn_roms\|desc_rom` (`30` layer micro-descriptors) | ROM | `32 × 128` (`111b` active) | `3,552` (`0.43 KiB`) | `4` | `2.20%` |
-| **TCN Core** | `tcn_fifo_arena\|arena_ram` (causal delay lines) | Simple Dual-Port | `8,192 × 64` | `524,288` (`64.0 KiB`) | `64` | `35.16%` |
+| **TCN Core** | `tcn_roms\|bias_rom` (`INT32` folded BN biases, `4,280` active) | Simple Dual-Port | `8,192 × 32` | `262,144` (`32.0 KiB`) | `32` | `17.58%` |
+| **TCN Core** | `tcn_roms\|mult_rom` (`INT16` dyadic multipliers, `4,280` active) | Simple Dual-Port | `8,192 × 16` | `131,072` (`16.0 KiB`) | `16` | `8.79%` |
+| **TCN Core** | `tcn_roms\|desc_rom` (`34` layer micro-descriptors + sentinel) | Simple Dual-Port | `64 × 118` (`128b` RTL) | `7,552` (`0.92 KiB`) | `4` | `2.20%` |
+| **SDRAM Ctrl** | `u_sdram_ctrl\|pf_ram` (`100→25 MHz` Gray-FIFO weight cache) | Dual-Clock SDP | `64 × 64` | `4,096` (`512 B`) | `2` | `1.10%` |
 | **JTAG-UART** | `jtag_uart_0\|rfifo` (host→FPGA burst RX FIFO) | Simple Dual-Port | `8,192 × 8` | `65,536` (`8.0 KiB`) | `8` | `4.40%` |
 | **JTAG-UART** | `jtag_uart_0\|wfifo` (FPGA→host TX FIFO) | Simple Dual-Port | `1,024 × 8` | `8,192` (`1.0 KiB`) | `1` | `0.55%` |
 | **JTAG-UART** | `u_link\|tx_fifo` (response framing queue) | Simple Dual-Port | `64 × 8` | `512` (`64 B`) | `1` | `0.55%` |
-| **VGA Console** | `vga_font_8x16\|font_rom` (`128` ASCII glyphs) | ROM | `2,048 × 8` | `16,384` (`2.0 KiB`) | `2` | `1.10%` |
 | **VGA Console** | `u_vga\|text_ram` (`80 × 26` character VRAM) | Simple Dual-Port | `2,048 × 7` | `14,336` (`1.75 KiB`) | `2` | `1.10%` |
 | **VGA Console** | `u_vga\|rx_fifo` (decoded char line-wrap queue) | Simple Dual-Port | `64 × 8` | `512` (`64 B`) | `1` | `0.55%` |
-| **STFT + AGC** | `u_rfft\|twiddle_rom` (`256`-pt cos/sin twiddles) | ROM | `256 × 32` | `8,192` (`1.0 KiB`) | `1` | `0.55%` |
-| **STFT + AGC** | `u_rfft\|hann_rom` (`Q1.15` 128-pt Hann window) | ROM | `128 × 16` | `2,048` (`256 B`) | `1` | `0.55%` |
 | **STFT + AGC** | `u_rfft\|pcm_ring` (128-sample sliding hop buffer) | Simple Dual-Port | `128 × 16` | `2,048` (`256 B`) | `1` | `0.55%` |
 | **Audio ADC** | `u_audio_adc\|fifo_mem` (`8 kHz` PCM burst FIFO) | Simple Dual-Port | `512 × 16` | `8,192` (`1.0 KiB`) | `1` | `0.55%` |
 | **Audio ADC** | `u_audio_adc\|fbuf` (64-sample `24-bit` FIR history) | Simple Dual-Port | `64 × 24` | `1,536` (`192 B`) | `1` | `0.55%` |
-| **Audio ADC** | `adc_fir_rom\|Ram0` (`Q1.17` 64-tap Kaiser FIR) | ROM | `64 × 18` | `1,152` (`144 B`) | `1` | `0.55%` |
-| **Total** | **18 Inferred / IP Block Memories** | — | — | **`1,311,840` (`160.14 KiB`)** | **`169 / 182`** | **`92.86%`** |
-| **Free** | **Unallocated M9K Blocks** | — | — | **`365,472` (`13` M9Ks)** | **`13 / 182`** | **`7.14%`** |
-
-*(2) `bias_rom` (`9` M9K slices) and `mult_rom` (`5` M9K slices) share two physical M9K locations (`M9K_X73_Y36_N0` and `M9K_X73_Y38_N0`) via dual independent single-port ROM packing (`9 + 5 − 2 = 12` physical M9Ks combined).*
+| **Total** | **12 Simple Dual-Port Block Memories (`0` ERAM)** | — | — | **`505,728` (`61.73 KiB`)** | **`70 / 182`** | **`38.46%`** |
+| **Free** | **Unallocated M9K Blocks** | — | — | **`1,171,584` (`112` M9Ks)** | **`112 / 182`** | **`61.54%`** |
 
 ---
 
 ## 5. Embedded DSP Multiplier Allocation (`24 / 144` `18×18` Blocks)
 
-The MAX 10 provides **`144` Embedded Multiplier Blocks**, each splittable into either **one `18×18` multiplier** or **two independent `9×9` multipliers** (`288` `9-bit` elements total):
+The 8-lane `INT8 × INT8` MAC engine is time-multiplexed across all 34 TCN layers, so upgrading from `C = 64` to `C = 128` requires **zero additional DSP multipliers** (`24 / 144` `18×18` blocks = `16.67%`):
 
 | Subsystem | Arithmetic Operations | `9×9` Multipliers | `18×18` Multipliers | `9-bit` Elements Used | Equivalent `18×18` Blocks | % of Chip DSPs |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -169,20 +173,18 @@ The MAX 10 provides **`144` Embedded Multiplier Blocks**, each splittable into e
 
 ## 6. DE10-Lite Board-Level Peripherals & I/O Pin Utilization
 
-Beyond the MAX 10 die itself, the Terasic DE10-Lite board provides external memory, clocks, analog conditioning, human-interface controls, video output, sensors, and expansion headers.
-
 ### 6.1 Board-Level Hardware Inventory (Used vs. Available)
 
 | DE10-Lite Onboard Peripheral | Available on Board | Used by CW Decoder | % Used | Free / Unused | Role / Notes |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **External SDRAM (`IS42S16320D`)** | `64 MB` (`32M × 16-bit`, `39` pins) | **`0 MB`** (`0` pins) | **0.0%** | **`64 MB` (`100%`)** | Entire model & VRAM fit in on-chip M9K |
-| **Clock Oscillators** | `3` (`2× 50 MHz`, `1× 10 MHz`) | **`1`** (`MAX10_CLK1_50` `PIN_P11`) | **33.3%** | **`2`** (`CLK2_50`, `ADC_CLK_10`) | `PIN_P11` drives `25 MHz` core + `10 MHz` ADC PLL |
-| **USB-Blaster JTAG / UART Port** | `1` (Mini-USB B via MAX II CPLD) | **`1`** | **100.0%** | `0` | Programming + `jtag_uart` PCM/STFT/`--listen` |
-| **VGA `4:4:4` Video DAC (`DB-15`)** | `1` (`12-bit` RGB + `HS`/`VS`, `14` pins) | **`1`** (`14` pins) | **100.0%** | `0` | `640×480 @ 60 Hz` 16-bin CW scope + `80×26` TTY |
+| :--- | :--- | :--- | ---: | :--- | :--- |
+| **External SDRAM (`IS42S16320D`)** | `64 MB` (`32M × 16-bit`, `39` pins) | **`535.0 KiB`** (`39` pins) | **0.82%** | **`63.48 MB` (`99.18%`)** | Bank 0 weights (`279 KiB`) + Bank 1 delay arena (`256 KiB`) |
+| **Clock Oscillators** | `3` (`2× 50 MHz`, `1× 10 MHz`) | **`1`** (`MAX10_CLK1_50` `PIN_P11`) | **33.3%** | **`2`** (`CLK2_50`, `ADC_CLK_10`) | `PIN_P11` drives `25 MHz` core + unified `PLL_1` (`10`/`100 MHz`) |
+| **USB-Blaster JTAG / UART Port** | `1` (Mini-USB B via MAX II CPLD) | **`1`** | **100.0%** | `0` | Programming + `jtag_uart` PCM/STFT/`--listen`/`--load-weights` |
+| **VGA `4:4:4` Video DAC (`DB-15`)** | `1` (`12-bit` RGB + `HS`/`VS`, `14` pins) | **`1`** (`14` pins) | **100.0%** | `0` | `640×480 @ 60 Hz` 16-bin CW scope + `80×26` TTY (`16.34 s` RF) |
 | **7-Segment Displays (`HEX5..0`)** | `6` digits (`48` segment/DP pins) | **`6` digits** (`48` pins) | **100.0%** | `0` digits (`6` DPs held off) | Live left-scrolling decoded CW marquee |
-| **User Red LEDs (`LEDR9..0`)** | `10` LEDs (`10` pins) | **`10` LEDs** (`10` pins) | **100.0%** | `0` | 4 views: S-meter, A0 ADC status, pipeline, link |
+| **User Red LEDs (`LEDR9..0`)** | `10` LEDs (`10` pins) | **`10` LEDs** (`10` pins) | **100.0%** | `0` | 4 views: S-meter, A0 ADC, pipeline (`sdram`/`model_ready`), link |
 | **Slide Switches (`SW9..0`)** | `10` switches (`10` pins) | **`7` active** (`10` wired) | **70.0%** | **`3` spare** (`SW[7:5]`) | `SW[0]` A0/USB, `SW[1]` amber, `SW[4:2]` gain, `SW[9:8]` LEDs |
-| **Pushbuttons (`KEY1..0`)** | `2` Schmitt-trigger keys (`2` pins) | **`1` active** (`2` wired) | **50.0%** | **`1` spare** (`KEY[1]`) | `KEY[0]` resets DSP/TCN & clears screen |
+| **Pushbuttons (`KEY1..0`)** | `2` Schmitt-trigger keys (`2` pins) | **`1` active** (`2` wired) | **50.0%** | **`1` spare** (`KEY[1]`) | `KEY[0]` resets DSP/TCN/SDRAM & triggers fresh UFM boot |
 | **Arduino Analog Inputs (`A0..A5`)** | `6` channels (`0–5 V` op-amp `÷2`) | **`1` channel** (`A0` / `PIN_F5`) | **16.7%** | **`5` channels** (`A1..A5`) | Live transceiver AF audio in (`2.5 V` bias + `RC` LPF) |
 | **Arduino Digital Header (`IO0..15`)** | `16` digital I/O + `RESET_N` (`17` pins) | **`0` pins** | **0.0%** | **`17` pins (`100%`)** | Completely free for shields / audio DAC / PTT |
 | **`2×20` GPIO Expansion (`JP1`)** | `36` `3.3 V` digital I/O pins | **`0` pins** | **0.0%** | **`36` pins (`100%`)** | Completely free for external RF/audio hardware |
@@ -190,11 +192,7 @@ Beyond the MAX 10 die itself, the Terasic DE10-Lite board provides external memo
 
 ### 6.2 FPGA Package Pin & I/O Bank Occupancy
 
-Out of **`360` user-capable I/O pins** on the `484-FBGA` package:
-* **`85` User RTL Pins (`23.61%`)** are explicitly assigned by `top.sv` (`13` inputs: `clk_50`, `key_n[1:0]`, `sw[9:0]`; `72` outputs: `hex0..5[7:0]`, `ledr[9:0]`, `vga_r/g/b[3:0]`, `vga_hs`, `vga_vs`).
-* **`16` Dual-Function Analog ADC Pins (Bank `1A`, `100%`)** are reserved in `2.5 V` analog mode by enabling the Modular ADC block (`~ALTERA_ADC1IN1~` on `PIN_F5` samples Arduino `A0`; the remaining 15 `ADC1`/`ADC2` pins in Bank `1A` are held as analog inputs).
-* **`8` Dual-Purpose JTAG & Config Pins** (`TMS`, `TCK`, `TDI`, `TDO`, `CONFIG_SEL`, `nCONFIG`, `nSTATUS`, `CONF_DONE`) are reserved for JTAG-UART and internal flash configuration.
-* **`251` Package I/O Pins** remain unallocated (configured as tri-stated inputs with weak pull-up).
+Out of **`360` user-capable I/O pins** on the `484-FBGA` package, **`124` User RTL Pins (`34.44%`)** are assigned by `top.sv` (`85` UI/clock pins + `39` `3.3-V LVTTL` SDRAM pins in Banks `5` and `6` using `65` dedicated IOE fast input/output/OE registers), leaving **`236` user digital I/O pins (`65.56%`)** free:
 
 | I/O Bank | `VCCIO` | Pins Used / Total | % Used | Assigned Board Signals |
 | :--- | ---: | ---: | ---: | :--- |
@@ -202,9 +200,9 @@ Out of **`360` user-capable I/O pins** on the `484-FBGA` package:
 | **Bank `1B`** | `2.5 V` | `4 / 24` | `16.7%` | JTAG TAP (`TMS`, `TCK`, `TDI`, `TDO`) |
 | **Bank `2`** | `3.3 V` | `11 / 36` | `30.6%` | VGA (`vga_b[3:0]`, `vga_g[3:0]`, `vga_r[1]`, `vga_hs`, `vga_vs`) |
 | **Bank `3`** | `3.3 V` | `4 / 48` | `8.3%` | `clk_50` (`PIN_P11`) + `vga_r[3:2]`, `vga_r[0]` |
-| **Bank `4`** | `2.5 V` | `0 / 48` | `0.0%` | Unused (GPIO / SDRAM bank) |
-| **Bank `5`** | `2.5 V` | `0 / 40` | `0.0%` | Unused (GPIO / SDRAM bank) |
-| **Bank `6`** | `3.3 V` | `30 / 60` | `50.0%` | 7-Segment displays (`HEX5..HEX1`) |
+| **Bank `4`** | `2.5 V` | `0 / 48` | `0.0%` | Completely free (`JP1` GPIO expansion bank) |
+| **Bank `5`** | `3.3 V` | `30 / 40` | `75.0%` | External SDRAM address, control, and data bus (`dram_*`) |
+| **Bank `6`** | `3.3 V` | `39 / 60` | `65.0%` | 7-Segment displays (`HEX5..HEX1`) + `9` SDRAM pins (`dram_clk` `PIN_L14`, `dram_dq`) |
 | **Bank `7`** | `3.3 V` | `40 / 52` | `76.9%` | `KEY[1:0]`, `SW[9:0]`, `LEDR[9:0]`, `HEX0..HEX3` |
 | **Bank `8`** | `2.5 V` | `4 / 36` | `11.1%` | Configuration pins (`CONFIG_SEL`, `nCONFIG`, `nSTATUS`, `CONF_DONE`) |
 
@@ -212,83 +210,71 @@ Out of **`360` user-capable I/O pins** on the `484-FBGA` package:
 
 ## 7. Clock Domains, Timing Slack & Compute Duty-Cycle Headroom
 
-### 7.1 Sign-Off Static Timing Summary (`top.sta.rpt`)
+### 7.1 Multi-Corner Sign-Off Static Timing Summary (`top.sta.rpt`)
 
 | Clock Domain | Target Freq. (Period) | Worst-Case `85 °C` `Fmax` | Worst Setup Slack (`85 °C`) | Worst Hold Slack (All Corners) | Total Negative Slack (TNS) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **`clk_25`** (Core DSP, TCN, VGA, Parser) | `25.00 MHz` (`40.000 ns`) | **`43.89 MHz`** (`47.35 MHz` @ `0 °C`) | `+17.218 ns` | `+0.075 ns` (`Fast 0 °C`) | **`0.000 ns`** |
-| **`clk_50`** (Input Osc. & `÷2` Divider) | `50.00 MHz` (`20.000 ns`) | — | `+16.455 ns` | `+1.308 ns` (`Fast 0 °C`) | **`0.000 ns`** |
-| **`adc_pll\|clk[0]`** (Modular ADC SAR) | `10.00 MHz` (`100.000 ns`) | — | Async CDC inside ADC IP | Min pulse width `+44.575 ns` | **`0.000 ns`** |
-| **`altera_reserved_tck`** (USB-Blaster JTAG) | `10.00 MHz` (`100.000 ns`) | **`129.70 MHz`** | `+46.145 ns` | `+0.147 ns` (`Fast 0 °C`) | **`0.000 ns`** |
+| **`clk_25`** (Core DSP, `C=128` TCN, UFM, VGA) | `25.00 MHz` (`40.000 ns`) | **`40.61 MHz`** (`43.73 MHz` @ `0 °C`) | `+15.377 ns` | `+0.052 ns` (`Fast 0 °C`) | **`0.000 ns`** |
+| **`pll1\|clk[1]`** (`clk_sdram` Controller & Read Capture) | `100.00 MHz` (`10.000 ns`) | **`109.75 MHz`** (`120.06 MHz` @ `0 °C`) | `+0.888 ns` | `+0.159 ns` (`Fast 0 °C`) | **`0.000 ns`** |
+| **`dram_clk_pin`** (`PIN_L14`, `-3.0 ns` External SDRAM I/O) | `100.00 MHz` (`10.000 ns`) | — *(External SDRAM bus)* | `+3.733 ns` (`Fast 0 °C`) | `+2.569 ns` (`Fast 0 °C`) | **`0.000 ns`** |
+| **`pll1\|clk[0]`** (`PLL_1` `C0` Modular ADC SAR) | `10.00 MHz` (`100.000 ns`) | — *(Async CDC in ADC IP)* | — | Min pulse width `+44.575 ns` | **`0.000 ns`** |
+| **`clk_50`** (Input Osc. & `÷2` Divider) | `50.00 MHz` (`20.000 ns`) | — | `+15.871 ns` | `+1.574 ns` (`Fast 0 °C`) | **`0.000 ns`** |
+| **`altera_reserved_tck`** (USB-Blaster JTAG) | `10.00 MHz` (`100.000 ns`) | **`131.75 MHz`** (`143.02 MHz` @ `0 °C`) | `+46.205 ns` | `+0.147 ns` (`Fast 0 °C`) | **`0.000 ns`** |
 
-### 7.2 Real-Time Compute Duty Cycle (Temporal Resource Usage)
+### 7.2 Real-Time Compute Duty Cycle (`200,000` Cycles per `8.00 ms` Audio Hop @ `25.0 MHz`)
 
-In addition to spatial silicon area, the `25.0 MHz` clock provides **`200,000` cycles per `8.0 ms` (`125 Hz`) STFT audio hop**:
-
-| Pipeline Stage | Cycles per `8.0 ms` Frame | Time @ `25.0 MHz` | % of Real-Time Frame Budget | Idle Compute Headroom |
+| Pipeline Stage | Cycles per `8.00 ms` Frame | Time @ `25.0 MHz` | % of Real-Time Frame Budget | Idle Compute Headroom |
 | :--- | ---: | ---: | ---: | ---: |
+| **Power-On UFM → SDRAM/M9K Boot Loader** | `~432,000` cycles *(one-time at boot)* | `17.3 ms` *(boot only)* | `0.00%` during streaming | Completed `< 20 ms` after reset |
 | **ADC CIC + 64-Tap FIR Decimator** | `64` MAC bursts (`8` samples × `64` cycles) | `20.5 µs` | `0.26%` | `99.74%` |
 | **256-Point Radix-2 RFFT + Log-EMA AGC** | `~1,350` cycles | `54.0 µs` | `0.68%` | `99.32%` |
-| **30-Layer 8-Lane `INT8` TCN + CTC** | `~11,500` cycles (`68,480` MACs) | `460.0 µs` | `5.75%` | `94.25%` |
-| **Combined End-to-End Frame Compute** | *(Pipelined across stages)* | **`< 0.52 ms`** | **`< 6.5%`** | **`> 93.5%` (`> 15×` real-time)** |
+| **34-Layer `C=128` 8-Lane `INT8` TCN + SDRAM + CTC** | `117,615` cycles (`285,696` MACs + SDRAM bursts) | `4.705 ms` | **`58.81%`** | **`41.19%`** |
+| **Combined End-to-End Streaming Compute** | *(Pipelined across stages; peak A0 FIFO `37 / 512`)* | **`4.705 ms`** | **`58.81%`** | **`41.19%` (`1.70×` real-time)** |
 
 ---
 
-## 8. `CausalCwTcn` Parameter Count & Model Sizing Comparison
+## 8. `CausalCwTcn` Parameter Count, Accuracy & Model Sizing (`C = 64` vs. `C = 128`)
 
-The project defines two `CausalCwTcn` configurations (`cw_model.py`): the **DE10-Lite M9K-resident model (`C = 64`, 7 blocks)** synthesized into `cw_tcn_core.sv`, and the **full reference model (`C = 128`, 8 blocks)** documented in `model_structure.md`.
-
-| Metric | DE10-Lite FPGA Model (`C = 64`, `d = 1..64`) | Full Reference Model (`C = 128`, `d = 1..128`) |
+| Metric | Previous M9K-Only Model (`C = 64`, `d = 1..64`) | Deployed DE10-Lite Model (`C = 128`, `d = 1..128`) |
 | :--- | ---: | ---: |
-| **Residual Blocks / Conv Layers** | `7` blocks (`30` conv layers) | `8` blocks (`34` conv layers) |
-| **Causal Receptive Field** | `1,019` frames (`8.15 s`) | `2,043` frames (`16.34 s`) |
-| **Trainable PyTorch Parameters** | **`72,248`** | **`294,200`** |
+| **Residual Blocks / Conv Layers** | `7` blocks (`30` conv layers) | **`8` blocks (`34` conv layers)** |
+| **Causal Receptive Field** | `1,019` frames (`8.15 s`) | **`2,043` frames (`16.34 s`)** |
+| **Trainable PyTorch Parameters** | `72,248` | **`294,200`** |
 | *+ Non-trainable BN running stats* | `3,712` (`29` BN layers) | `8,448` (`33` BN layers) |
-| **BN-Folded Inference Parameters** | **`70,392`** | **`289,976`** |
-| ↳ Folded `INT8` Conv Weights | `68,480` (`66.88 KiB`) | `285,696` (`279.00 KiB`) |
-| ↳ Folded `INT32` Biases | `1,912` (`7.47 KiB`) | `4,280` (`16.72 KiB`) |
-| *+ `INT16` Dyadic Requant Multipliers* | `1,919` (`3.75 KiB`) | `4,288` (`8.38 KiB`) |
-| **Causal Delay-Line State (`INT8`)** | `65,056 B` (`63.53 KiB`, packed in `64 KiB`) | `261,152 B` (`255.03 KiB`) |
-| **Combined Neural Memory (Params + State)** | `~143.1 KiB` (`148` M9Ks w/ desc ROM) | `559.13 KiB` |
-| **MACs per `8.0 ms` STFT Frame** | `68,480` (`8.56 MMAC/s`) | `285,696` (`35.71 MMAC/s`) |
-| **Quantized `INT8` Test CER / WER** | `8.35%` CER / `12.08%` WER | `3.51%` CER / `6.49%` WER |
+| **BN-Folded Inference Parameters** | `70,392` | **`289,976`** |
+| ↳ Folded `INT8` Conv Weights | `68,480` (`66.88 KiB` in M9K) | **`285,696` (`279.00 KiB` in SDRAM Bank 0)** |
+| ↳ Folded `INT32` Biases | `1,912` (`7.47 KiB` in M9K) | **`4,280` (`16.72 KiB` in M9K `bias_rom`)** |
+| *+ `INT16` Dyadic Requant Multipliers* | `1,919` (`3.75 KiB` in M9K) | **`4,288` (`8.38 KiB` in M9K `mult_rom` + `desc_rom`)** |
+| **Causal Delay-Line State (`INT8`)** | `65,056 B` (`64 KiB` in M9K) | **`261,120 B` (`2,040 × 128 B` = `255.00 KiB` in SDRAM Bank 1)** |
+| **MACs per `8.0 ms` STFT Frame** | `68,480` (`8.56 MMAC/s`) | **`285,696` (`35.71 MMAC/s`)** |
+| **1,000-QSO Streaming `INT8` CER (Overall)** | `5.45%` CER | **`3.16%` CER (`−42.0%` relative error)** |
+| **1,000-QSO Slow-Morse CER (`5–12 WPM`)** | `40.76%` CER | **`10.05%` CER (`4.06×` error reduction)** |
 
-### Layer Breakdown of the Deployed DE10-Lite Model (`C = 64`)
-1. **Causal Stem (`16 → 64`, `k = 3` + `BatchNorm1d(64)`)**: `3,072` conv weights + `128` BN ($\gamma, \beta$) = **`3,200` trainable** (**`3,136` folded**: `3,072` `INT8` weights + `64` `INT32` biases).
-2. **7× `CausalTcnBlock` (`C = 64`, `k = 5`, 2 depthwise-separable units/block)**: `2 × (320 DW + 128 BN + 4,096 PW + 128 BN)` = **`9,344` trainable per block** (`8,832` weights + `256` biases = **`9,088` folded per block**) → **`65,408` trainable** (**`63,616` folded**) across all 7 blocks.
-3. **`1×1` CTC Output Head (`64 → 56`, `k = 1`, with bias)**: `3,584` weights + `56` biases = **`3,640` trainable & folded**.
+### Layer Breakdown of the Deployed DE10-Lite Model (`C = 128`)
+1. **Causal Stem (`16 → 128`, `k = 3` + `BatchNorm1d(128)`)**: `6,144` conv weights + `256` BN ($\gamma, \beta$) = **`6,400` trainable** (**`6,272` folded**: `6,144` `INT8` weights + `128` `INT32` biases).
+2. **8× `CausalTcnBlock` (`C = 128`, `k = 5`, `d = 1, 2, 4, 8, 16, 32, 64, 128`)**: `2 × (640 DW + 256 BN + 16,384 PW + 256 BN)` = **`35,072` trainable per block** (`34,048` weights + `512` biases = **`34,560` folded per block**) → **`280,576` trainable** (**`276,480` folded**) across all 8 blocks.
+3. **`1×1` CTC Output Head (`128 → 56`, `k = 1`, with bias)**: `7,168` weights + `56` biases = **`7,224` trainable & folded**.
 
 ---
 
 ## 9. Remaining Capacity & Future Expansion Headroom on DE10-Lite
 
-Because only **M9K SRAM (`92.9%`)** is near capacity while **LEs (`61.4%` free)**, **DSPs (`83.3%` free)**, **SDRAM (`100%` free)**, and **expansion headers (`53` digital + `5` analog pins free)** have large reserves, several upgrades remain straightforward:
+With the `C = 128` model weights and delay arena hosted in external SDRAM (`99.18%` of `64 MB` still free!), the MAX 10 FPGA now has **`112` free M9K blocks (`61.54%`)**, **`18,724` free LEs (`37.63%`)**, **`120` free `18×18` DSP blocks (`83.33%`)**, **`3` free PLLs**, and **`41.2%` idle frame compute cycles**:
 
-1. **Full `C = 128`, 8-Block (`559 KB`, `3.51%` CER) Model via Onboard SDRAM**: Adding a lightweight burst SDRAM controller (~`600` LEs, `39` unused pins in Banks `4`/`5`) unlocks all **`64 MB`** of external memory (`>100×` the size of the `C = 128` checkpoint) while freeing `68` M9K weight-ROM blocks on-chip.
-2. **Hardware CTC Prefix Beam-Search Decoder**: With **`30,562` free LEs**, **`13` free M9K blocks (`13 KiB`)**, and **`>93%` idle clock cycles** between `8 ms` frames, a `K = 8` beam-search decoder or callsign dictionary language model easily fits in fabric.
-3. **Multi-Channel / Diversity Receiver Audio**: **`ADC2`** (`1` full 1 MSPS SAR ADC block) and **`5` Arduino analog inputs (`A1..A5`)** remain unused, alongside **`120` free `18×18` DSP blocks**, enabling dual-receiver diversity or simultaneous multi-subband CW decoding across a wider `3 kHz` SSB passband.
-4. **External Audio Sidetone DAC, Rotary VFO Encoder, or Keyer I/O**: All **`36` GPIO pins** and **`17` Arduino digital pins** (`53` pins total), plus **`3` spare slide switches (`SW[7:5]`)** and **`1` spare pushbutton (`KEY[1]`)**, remain completely free.
+1. **Hardware CTC Prefix Beam-Search & Callsign Dictionary LM**: **`112` free M9K blocks (`112 KiB` on-chip SRAM)** and `18.7K` free LEs easily accommodate a `K = 8` CTC beam-search decoder with an on-chip contest callsign / prosign trie.
+2. **Multi-Channel Panoramic CW Skimmer (`3 kHz` SSB Passband)**: **`ADC2`** (`1` full 1 MSPS SAR ADC block), **`5` Arduino analog inputs (`A1..A5`)**, **`120` free `18×18` DSP blocks**, and **`63.48 MB` free SDRAM** can support multi-channel subband tracking across an entire `3 kHz` receiver passband.
+3. **VGA Waterfall & Audio Sidetone / Keyer Shield**: `112` free M9Ks provide ample dual-port VRAM for a high-resolution scrolling pixel waterfall alongside the 16-bin bar scope, while all **`53` GPIO + Arduino digital pins** remain 100% free.
 
 ---
 
 ## 10. Alternative & Lower-Cost FPGA Board Evaluation
 
-The **Terasic DE10-Lite (~$140–$150)** is priced as an academic teaching kit, and its **`182 KiB` M9K ceiling** is the sole bottleneck preventing 100% on-chip deployment of the larger `C = 128` (`3.51%` CER) model. Because the arithmetic workload is modest (`~19k` LUT4s, `24` `18×18` DSPs, `< 36 MMAC/s`), several boards at **1/3 to 2/3 the price** are both less expensive and better matched to this project:
+With external SDRAM + UFM flash boot unlocked, the DE10-Lite (`~$140–$150`) runs the **full `C = 128` (`3.16%` CER) model standalone** with comfortable margin across every resource. For new hardware builds targeting lower BOM cost or single-chip BRAM operation without external SDRAM:
 
-| Board (FPGA Device) | Typical Price | Logic Capacity | On-Chip BRAM + Dist. RAM | DSP Multipliers | Audio In & Video Out | Fits `C=64` (`160 KiB`) On-Chip? | Fits Full `C=128` (`559 KiB`) On-Chip? |
+| Board (FPGA Device) | Typical Price | Logic Capacity | On-Chip BRAM + Dist. RAM | DSP Multipliers | Audio In & Video Out | Fits `C=64` (`160 KiB`) On-Chip? | Fits Full `C=128` (`559 KiB`)? |
 | :--- | ---: | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Terasic DE10-Lite** (`MAX 10 10M50`) *(current)* | **~$140–$150** | `49.8K` LE | `182 KiB` M9K | `144` (`18×18`) | On-die `12-bit` ADC, VGA | **Yes** (`93%` M9K) | No (needs `64 MB` SDRAM) |
-| **Colorlight i9 + Ext. Dock** (`Lattice ECP5-45F`) | **~$35–$50** | `44K` LUT4 | `216 KiB` EBR + `~85 KiB` dist. | `72` (`18×18`) | Ext. `$4` I2S ADC, **HDMI** | **Yes** (`~74%` EBR) | Via onboard `8 MB` SDRAM |
-| **Wukong / QMTECH `XC7A100T`** (`Xilinx Artix-7 100T`) | **~$75–$105** | `63.4K` LUT6 (`~101K` LC) | **`540 KiB` BRAM** (`607 KiB` w/ parity) + **`148 KiB` LUTRAM** | `240` (`25×18`) | On-die `12-bit` **XADC**, **HDMI** | **Yes** (`~27%` BRAM) | **Yes — 100% on-chip!** |
-| **Sipeed Tang Console / Mega 60K** (`Gowin GW5AT-60`) | **~$70–$90** | `59.7K` LUT4 | `236 KiB` BSRAM + `57 KiB` SSRAM | `118` (`27×18`) | Ext. `$4` I2S ADC, **HDMI** | **Yes** (`~68%` BSRAM) | Via onboard DDR3/SDRAM |
-| **Sipeed Tang Nano 20K** (`Gowin GW2AR-18`) | **~$22–$28** | `20.7K` LUT4 | `92 KiB` BSRAM + `8 MB` in-pkg SDRAM | `48` (`18×18`) | Ext. `$4` I2S ADC, **HDMI** | Arena in BSRAM + weights in SDRAM | Arena + weights in SDRAM |
-
-### Recommended Choices by Goal
-1. **Best Value + 100% Open-Source CLI Flow (~$40–$50 total): Muse Lab Colorlight i9 (`LFE5U-45F`) + `$4` `PCM1808` 24-Bit I2S ADC**
-   * **1/3 the price** of DE10-Lite with **+19% more on-chip block RAM (`216 KiB` vs. `182 KiB`)**, native **HDMI/DVI** output, `8 MB` onboard SDRAM, and ~15-second compiles using the open-source `Yosys` + `nextpnr-ecp5` + `openFPGALoader` toolchain.
-   * Pairing a `$4` `PCM1808` (or `$15` Pmod I2S2) **24-bit $\Delta\Sigma$ audio ADC** delivers **>95 dB dynamic range** with built-in anti-alias filtering—superior weak-signal CW dynamic range compared to a 12-bit SAR ADC—while simplifying the RTL interface to a ~35-line I2S receiver.
-2. **Best Performance Upgrade at Half the Price (~$80–$100): Wukong or QMTECH Xilinx Artix-7 `XC7A100T`**
-   * Provides **`3.3×` the on-chip block RAM** (`135 × 36 Kb` BRAM + `148 KiB` distributed LUTRAM) and **`240` `DSP48E1` (`25×18`) slices**, fitting the **entire `294k`-parameter `C = 128` (`3.51%` CER) TCN 100% in on-chip SRAM** with zero external DRAM controller.
-   * Includes Xilinx's on-die **12-bit 1 MSPS XADC** (reusing the exact 4-component passive `RC` audio bias/filter circuit) plus native **HDMI**.
-3. **Lowest Possible Cost (~$25–$30 total): Sipeed Tang Nano 20K (`GW2AR-18`) + `PCM1808` I2S ADC**
-   * Breadboard-sized with native **HDMI**, `20.7K` LUT4s, `48` `18×18` DSPs, `92 KiB` BSRAM (holding the `64 KiB` TCN delay arena, STFT buffers, and VGA/HDMI text buffer on-chip), and `8 MB` co-packaged internal SDRAM for linear burst streaming of read-only TCN weights.
+| **Terasic DE10-Lite** (`MAX 10 10M50`) *(current)* | **~$140–$150** | `49.8K` LE | `182 KiB` M9K + `448 KiB` UFM | `144` (`18×18`) | On-die `12-bit` ADC, VGA | **Yes** (`93%` M9K) | **Deployed!** (`38%` M9K + `0.8%` of `64 MB` SDRAM + UFM) |
+| **Colorlight i9 + Ext. Dock** (`Lattice ECP5-45F`) | **~$35–$50** | `44K` LUT4 | `216 KiB` EBR + `~85 KiB` dist. | `72` (`18×18`) | Ext. `$4` I2S ADC, **HDMI** | **Yes** (`~74%` EBR) | **Yes** (via onboard `8 MB` SDRAM + SPI Flash) |
+| **Wukong / QMTECH `XC7A100T`** (`Xilinx Artix-7 100T`) | **~$75–$105** | `63.4K` LUT6 (`~101K` LC) | **`540 KiB` BRAM** (`607 KiB` w/ parity) + **`148 KiB` LUTRAM** | `240` (`25×18`) | On-die `12-bit` **XADC**, **HDMI** | **Yes** (`~27%` BRAM) | **Yes — 100% on-chip BRAM!** |
+| **Sipeed Tang Console / Mega 60K** (`Gowin GW5AT-60`) | **~$70–$90** | `59.7K` LUT4 | `236 KiB` BSRAM + `57 KiB` SSRAM | `118` (`27×18`) | Ext. `$4` I2S ADC, **HDMI** | **Yes** (`~68%` BSRAM) | **Yes** (via onboard DDR3/SDRAM) |
+| **Sipeed Tang Nano 20K** (`Gowin GW2AR-18`) | **~$22–$28** | `20.7K` LUT4 | `92 KiB` BSRAM + `8 MB` in-pkg SDRAM | `48` (`18×18`) | Ext. `$4` I2S ADC, **HDMI** | Arena in BSRAM + SDRAM | **Yes** (via `8 MB` in-pkg SDRAM, `16`-lane / `50 MHz` core) |

@@ -13,7 +13,10 @@
 module top #(
     // ADC command period in clk_sys cycles: 25 MHz / 125 = 200 kHz raw rate
     parameter int ADC_CMD_DIV       = 125,
-    parameter int SDRAM_INIT_CYCLES = 20000
+    parameter int SDRAM_INIT_CYCLES = 20000,
+    parameter bit SIM_SKIP_UFM      = 1'b1,
+    parameter     SIM_UFM_HEX       = "rom/weights_ufm_32b.hex",
+    parameter int SIM_UFM_WORDS     = 80244
 ) (
     input  logic        clk_50,
     input  logic [1:0]  key_n,
@@ -111,17 +114,25 @@ module top #(
     logic [4:0] sdram_pll_clk;
     logic       sdram_pll_locked;
 
+    // Unified PLL_1 (500 MHz VCO from 50 MHz PIN_P11):
+    //   C0 (clk[0]) =  10.0 MHz (  0 ps) -> dedicated hard route to ADC1
+    //   C1 (clk[1]) = 100.0 MHz (  0 ps) -> internal clk_sdram (compensated)
+    //   C2 (clk[2]) = 100.0 MHz (-3000 ps) -> external dram_clk (PIN_L14)
     altpll #(
         .bandwidth_type          ("AUTO"),
-        .clk0_divide_by          (1),
+        .clk0_divide_by          (5),
         .clk0_duty_cycle         (50),
-        .clk0_multiply_by        (2),
+        .clk0_multiply_by        (1),
         .clk0_phase_shift        ("0"),
         .clk1_divide_by          (1),
         .clk1_duty_cycle         (50),
         .clk1_multiply_by        (2),
-        .clk1_phase_shift        ("-3000"),
-        .compensate_clock        ("CLK0"),
+        .clk1_phase_shift        ("0"),
+        .clk2_divide_by          (1),
+        .clk2_duty_cycle         (50),
+        .clk2_multiply_by        (2),
+        .clk2_phase_shift        ("-3000"),
+        .compensate_clock        ("CLK1"),
         .inclk0_input_frequency  (20000),
         .intended_device_family  ("MAX 10"),
         .lpm_hint                ("CBX_MODULE_PREFIX=sdram_pll"),
@@ -133,7 +144,7 @@ module top #(
         .port_locked             ("PORT_USED"),
         .port_clk0               ("PORT_USED"),
         .port_clk1               ("PORT_USED"),
-        .port_clk2               ("PORT_UNUSED"),
+        .port_clk2               ("PORT_USED"),
         .port_clk3               ("PORT_UNUSED"),
         .port_clk4               ("PORT_UNUSED"),
         .width_clock             (5)
@@ -143,8 +154,9 @@ module top #(
         .locked (sdram_pll_locked)
     );
 
-    assign clk_sdram = sdram_pll_clk[0];
-    assign dram_clk  = sdram_pll_clk[1];
+    wire adc_pll_clk_10 = sdram_pll_clk[0];
+    assign clk_sdram    = sdram_pll_clk[1];
+    assign dram_clk     = sdram_pll_clk[2];
 
     wire        sd_arst_n = rst_n && sdram_pll_locked;
     logic [1:0] sd_rst_sync;
@@ -248,11 +260,34 @@ module top #(
     wire  [63:0]        tcn_stft_hi    = dsp_stft_valid ? dsp_stft_hi : host_stft_hi;
     wire                tcn_stft_valid = dsp_stft_valid || host_stft_valid;
 
-    // SDRAM Controller <-> TCN Core & Loader Buses
+    // SDRAM Controller <-> TCN Core & UFM/JTAG Model Loader Buses
     logic               sdram_init_done;
-    logic               ldr_ready_unused;
+    logic               ldr_valid;
+    logic               ldr_ready;
+    logic               ldr_we;
+    logic [15:0]        ldr_addr;
+    logic [63:0]        ldr_wdata;
     logic [63:0]        ldr_rdata_unused;
-    logic               ldr_done_unused;
+    logic               ldr_done;
+    logic               w_cache_flush;
+
+    logic               host_load_start;
+    logic [31:0]        host_word_data;
+    logic               host_word_valid;
+    logic               host_word_ready;
+    logic               loader_busy;
+    logic               model_ready;
+    logic [31:0]        model_hash;
+
+    logic               tbl_bias_we;
+    logic               tbl_mult_we;
+    logic [12:0]        tbl_bm_waddr;
+    logic [31:0]        tbl_bias_wdata;
+    logic [15:0]        tbl_mult_wdata;
+    logic               tbl_desc_we;
+    logic [5:0]         tbl_desc_waddr;
+    logic [127:0]       tbl_desc_wdata;
+
     logic               tcn_w_rd_req;
     logic [15:0]        tcn_w_rd_addr;
     logic [63:0]        tcn_w_rd_data;
@@ -284,30 +319,37 @@ module top #(
         tcn_logit_valid,
         tcn_logit_ch,
         tcn_logit_val,
-        ldr_ready_unused,
-        ldr_rdata_unused,
-        ldr_done_unused
+        ldr_rdata_unused
     };
     /* verilator lint_on UNUSEDSIGNAL */
+
+`ifdef SIMULATION
+    localparam int HW_SDRAM_READ_LAT = 5;
+`else
+    // On MAX 10 silicon, altpll clk1 (-3.0 ns) + PIN_L14 pad delay (~3.3 ns)
+    // latches READ on the +10.3 ns edge; CAS=3 + tAC (5.4 ns) + input buffer
+    // lands D0 cleanly ahead of clk_sdram Edge 5 (50 ns) -> consumed on Edge 6.
+    localparam int HW_SDRAM_READ_LAT = 6;
+`endif
 
     sdram_ctrl_64b #(
         .INIT_WAIT_CYCLES (SDRAM_INIT_CYCLES),
         .REFRESH_INTERVAL (750),
         .CAS_LATENCY      (3),
-        .READ_CAPTURE_LAT (5),
+        .READ_CAPTURE_LAT (HW_SDRAM_READ_LAT),
         .MAX_WEIGHT_WORDS (35712)
     ) u_sdram_ctrl (
         .clk_sys         (clk_sys),
         .rst_sys_n       (rst_n),
         .init_done       (sdram_init_done),
-        .ldr_valid       (1'b0),
-        .ldr_ready       (ldr_ready_unused),
-        .ldr_we          (1'b0),
-        .ldr_addr        (16'd0),
-        .ldr_wdata       (64'd0),
+        .ldr_valid       (ldr_valid),
+        .ldr_ready       (ldr_ready),
+        .ldr_we          (ldr_we),
+        .ldr_addr        (ldr_addr),
+        .ldr_wdata       (ldr_wdata),
         .ldr_rdata       (ldr_rdata_unused),
-        .ldr_done        (ldr_done_unused),
-        .w_cache_flush   (1'b0),
+        .ldr_done        (ldr_done),
+        .w_cache_flush   (w_cache_flush),
         .w_rd_req        (tcn_w_rd_req),
         .w_rd_addr       (tcn_w_rd_addr),
         .w_rd_data       (tcn_w_rd_data),
@@ -335,6 +377,38 @@ module top #(
         .dram_dq_oe      (sdram_dq_oe)
     );
 
+    ufm_weight_loader #(
+        .SIM_SKIP_UFM  (SIM_SKIP_UFM),
+        .SIM_UFM_HEX   (SIM_UFM_HEX),
+        .SIM_UFM_WORDS (SIM_UFM_WORDS)
+    ) u_weight_loader (
+        .clk             (clk_sys),
+        .rst_n           (rst_n),
+        .sdram_init_done (sdram_init_done),
+        .host_load_start (host_load_start),
+        .host_word_data  (host_word_data),
+        .host_word_valid (host_word_valid),
+        .host_word_ready (host_word_ready),
+        .ldr_valid       (ldr_valid),
+        .ldr_ready       (ldr_ready),
+        .ldr_we          (ldr_we),
+        .ldr_addr        (ldr_addr),
+        .ldr_wdata       (ldr_wdata),
+        .ldr_done        (ldr_done),
+        .w_cache_flush   (w_cache_flush),
+        .tbl_bias_we     (tbl_bias_we),
+        .tbl_mult_we     (tbl_mult_we),
+        .tbl_bm_waddr    (tbl_bm_waddr),
+        .tbl_bias_wdata  (tbl_bias_wdata),
+        .tbl_mult_wdata  (tbl_mult_wdata),
+        .tbl_desc_we     (tbl_desc_we),
+        .tbl_desc_waddr  (tbl_desc_waddr),
+        .tbl_desc_wdata  (tbl_desc_wdata),
+        .busy            (loader_busy),
+        .model_ready     (model_ready),
+        .model_hash      (model_hash)
+    );
+
     cmd_parser u_parser (
         .clk             (clk_sys),
         .rst_n           (rst_n),
@@ -344,11 +418,19 @@ module top #(
         .tx_data         (tx_data),
         .tx_valid        (tx_valid),
         .tx_ready        (tx_ready),
+        .sdram_init_done (sdram_init_done),
+        .loader_busy     (loader_busy),
+        .model_ready     (model_ready),
+        .model_hash      (model_hash),
         .dsp_busy        (dsp_busy),
         .tcn_busy        (tcn_busy),
         .tcn_frame_done  (tcn_frame_done),
         .dec_char_in     (tcn_char_out),
         .dec_char_valid  (tcn_char_valid),
+        .host_load_start (host_load_start),
+        .host_word_data  (host_word_data),
+        .host_word_valid (host_word_valid),
+        .host_word_ready (host_word_ready),
         .soft_rst        (soft_rst),
         .marquee_char    (marquee_char),
         .marquee_valid   (marquee_valid),
@@ -383,13 +465,17 @@ module top #(
         ,
         .sim_adc_code   (sim_adc_code),
         .sim_adc_strobe (sim_adc_strobe)
+`else
+        ,
+        .adc_pll_clk    (adc_pll_clk_10),
+        .adc_pll_locked (sdram_pll_locked)
 `endif
     );
 
     cw_stft_agc u_stft_agc (
         .clk             (clk_sys),
         .rst_n           (rst_n),
-        .soft_rst        (dsp_rst),
+        .soft_rst        (dsp_rst || !model_ready),
         .pcm_in          (dsp_pcm),
         .pcm_valid       (dsp_pcm_valid),
         .pcm_ready       (dsp_pcm_ready),
@@ -405,10 +491,18 @@ module top #(
         .clk              (clk_sys),
         .rst_n            (rst_n),
         .soft_rst         (dsp_rst),
-        .mem_ready        (sdram_init_done),
+        .mem_ready        (sdram_init_done && model_ready),
         .stft_vec_lo      (tcn_stft_lo),
         .stft_vec_hi      (tcn_stft_hi),
         .stft_valid       (tcn_stft_valid),
+        .tbl_bias_we      (tbl_bias_we),
+        .tbl_mult_we      (tbl_mult_we),
+        .tbl_bm_waddr     (tbl_bm_waddr),
+        .tbl_bias_wdata   (tbl_bias_wdata),
+        .tbl_mult_wdata   (tbl_mult_wdata),
+        .tbl_desc_we      (tbl_desc_we),
+        .tbl_desc_waddr   (tbl_desc_waddr),
+        .tbl_desc_wdata   (tbl_desc_wdata),
         .w_rd_req         (tcn_w_rd_req),
         .w_rd_addr        (tcn_w_rd_addr),
         .w_rd_data        (tcn_w_rd_data),
@@ -502,7 +596,8 @@ module top #(
                 pcm_valid,
                 pcm_ready,
                 sdram_init_done,
-                hb_cnt[23:20]
+                model_ready,
+                hb_cnt[23:21]
             };
         end else begin
             ledr[0] = (active_peak_level >= 7'd16) ? 1'b1 : hb_cnt[23];
