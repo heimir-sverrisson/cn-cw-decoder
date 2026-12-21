@@ -7,11 +7,11 @@ ADC_QIP  := ip/adc_a0/synthesis/adc_a0.qip
 VGA_SRCS := rtl/vga_font_8x16.sv rtl/vga_cw_console.sv
 DSP_SRCS := rtl/rfft256_hann.sv rtl/log_ema_agc.sv rtl/cw_stft_agc.sv
 ADC_SRCS := rtl/adc_fir_rom.sv rtl/max10_audio_adc.sv
-TCN_SRCS := rtl/tcn_roms.sv rtl/tcn_fifo_arena.sv rtl/tcn_mac8_engine.sv \
+TCN_SRCS := rtl/sdram_ctrl_64b.sv rtl/tcn_roms.sv rtl/tcn_mac8_engine.sv \
             rtl/ctc_greedy_decoder.sv rtl/cw_tcn_core.sv
 RTL_SRCS := rtl/jtag_uart_link.sv rtl/hex_marquee.sv $(VGA_SRCS) \
             rtl/cmd_parser.sv $(ADC_SRCS) $(DSP_SRCS) $(TCN_SRCS) top.sv
-ROM_HEXS := rom/weights_bank0_64b.hex rom/weights_bank1_64b.hex \
+ROM_HEXS := rom/weights_64b.hex rom/weights_sdram_16b.hex \
             rom/bias_i32.hex rom/mult_i16.hex rom/layer_desc.hex
 
 QUARTUS_FALLBACK := $(firstword $(wildcard $(HOME)/intelFPGA_lite/*/quartus/bin/quartus_sh))
@@ -70,30 +70,30 @@ sim-sdram: rtl/sdram_ctrl_64b.sv tb/sim_is42s16320d.sv tb/tb_sdram_ctrl.sv
 		-o tb_sdram_sim --Mdir sim_out/vsdram
 	./sim_out/vsdram/tb_sdram_sim
 
-sim-f2: $(RTL_SRCS) $(ROM_HEXS) tb/tb_phase_f2.sv
+sim-f2: $(RTL_SRCS) $(ROM_HEXS) tb/sim_is42s16320d.sv tb/tb_phase_f2.sv
 	mkdir -p sim_out
-	iverilog -g2012 -DSIMULATION -o sim_out/tb_f2.vvp $(RTL_SRCS) tb/tb_phase_f2.sv
+	iverilog -g2012 -DSIMULATION -o sim_out/tb_f2.vvp $(RTL_SRCS) tb/sim_is42s16320d.sv tb/tb_phase_f2.sv
 	vvp sim_out/tb_f2.vvp
 
-sim-f3: $(TCN_SRCS) $(ROM_HEXS) tb/tb_phase_f3.sv
+sim-f3: $(TCN_SRCS) $(ROM_HEXS) tb/sim_is42s16320d.sv tb/tb_phase_f3.sv
 	mkdir -p sim_out
-	verilator --binary -Wall -Wno-DECLFILENAME -Wno-TIMESCALEMOD \
-		--top-module tb_phase_f3 $(TCN_SRCS) tb/tb_phase_f3.sv \
-		-o tb_f3_sim --Mdir sim_out/vf3
+	verilator --binary -Wall -DSIMULATION -Wno-DECLFILENAME -Wno-TIMESCALEMOD \
+		--top-module tb_phase_f3 $(TCN_SRCS) tb/sim_is42s16320d.sv \
+		tb/tb_phase_f3.sv -o tb_f3_sim --Mdir sim_out/vf3
 	./sim_out/vf3/tb_f3_sim
 
-sim-f4: $(RTL_SRCS) $(ROM_HEXS) tb/tb_phase_f4.sv
+sim-f4: $(RTL_SRCS) $(ROM_HEXS) tb/sim_is42s16320d.sv tb/tb_phase_f4.sv
 	mkdir -p sim_out
 	verilator --binary -Wall -DSIMULATION -Wno-DECLFILENAME -Wno-TIMESCALEMOD \
-		--top-module tb_phase_f4 $(RTL_SRCS) tb/tb_phase_f4.sv \
-		-o tb_f4_sim --Mdir sim_out/vf4
+		--top-module tb_phase_f4 $(RTL_SRCS) tb/sim_is42s16320d.sv \
+		tb/tb_phase_f4.sv -o tb_f4_sim --Mdir sim_out/vf4
 	./sim_out/vf4/tb_f4_sim
 
-sim-f5: $(RTL_SRCS) $(ROM_HEXS) tb/tb_phase_f5.sv
+sim-f5: $(RTL_SRCS) $(ROM_HEXS) tb/sim_is42s16320d.sv tb/tb_phase_f5.sv
 	mkdir -p sim_out
 	verilator --binary -Wall -DSIMULATION -Wno-DECLFILENAME -Wno-TIMESCALEMOD \
-		--top-module tb_phase_f5 $(RTL_SRCS) tb/tb_phase_f5.sv \
-		-o tb_f5_sim --Mdir sim_out/vf5
+		--top-module tb_phase_f5 $(RTL_SRCS) tb/sim_is42s16320d.sv \
+		tb/tb_phase_f5.sv -o tb_f5_sim --Mdir sim_out/vf5
 	./sim_out/vf5/tb_f5_sim
 
 sim-vga: $(VGA_SRCS) tb/tb_vga_console.sv

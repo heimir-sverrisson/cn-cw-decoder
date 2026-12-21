@@ -1,6 +1,6 @@
-// DE10-Lite Top-Level CW Decoder (Phase F5: JTAG-UART + MAX 10 ADC Arduino A0
-// audio input + On-Chip 8 kHz Causal STFT/Log-EMA AGC + 8-Lane INT8 Dilated
-// TCN + Greedy CTC + Marquee/S-Meter + VGA console).
+// DE10-Lite Top-Level CW Decoder (C=128, 8-Block 34-Layer INT8 TCN + 64 MB
+// External SDRAM + MAX 10 ADC Arduino A0 Audio Input + On-Chip 8 kHz Causal
+// STFT/Log-EMA AGC + Greedy CTC + 7-Seg Marquee + VGA Console).
 //
 // Switches / keys:
 //   SW[0]    0 = host USB PCM/STFT stream, 1 = live Arduino A0 analog audio
@@ -12,37 +12,56 @@
 //   KEY[0]   reset / clear screen
 module top #(
     // ADC command period in clk_sys cycles: 25 MHz / 125 = 200 kHz raw rate
-    parameter int ADC_CMD_DIV = 125
+    parameter int ADC_CMD_DIV       = 125,
+    parameter int SDRAM_INIT_CYCLES = 20000
 ) (
-    input  logic       clk_50,
-    input  logic [1:0] key_n,
-    input  logic [9:0] sw,
-    output logic [9:0] ledr,
-    output logic [7:0] hex0,
-    output logic [7:0] hex1,
-    output logic [7:0] hex2,
-    output logic [7:0] hex3,
-    output logic [7:0] hex4,
-    output logic [7:0] hex5,
-    output logic       vga_hs,
-    output logic       vga_vs,
-    output logic [3:0] vga_r,
-    output logic [3:0] vga_g,
-    output logic [3:0] vga_b
+    input  logic        clk_50,
+    input  logic [1:0]  key_n,
+    input  logic [9:0]  sw,
+    output logic [9:0]  ledr,
+    output logic [7:0]  hex0,
+    output logic [7:0]  hex1,
+    output logic [7:0]  hex2,
+    output logic [7:0]  hex3,
+    output logic [7:0]  hex4,
+    output logic [7:0]  hex5,
+    output logic        vga_hs,
+    output logic        vga_vs,
+    output logic [3:0]  vga_r,
+    output logic [3:0]  vga_g,
+    output logic [3:0]  vga_b,
 
-`ifdef SIMULATION
+    // Onboard 64 MB SDRAM (IS42S16320D, 32M x 16-bit)
+    output logic        dram_clk,
+    output logic        dram_cke,
+    output logic        dram_cs_n,
+    output logic        dram_ras_n,
+    output logic        dram_cas_n,
+    output logic        dram_we_n,
+    output logic [1:0]  dram_ba,
+    output logic [12:0] dram_addr,
+    output logic        dram_udqm,
+    output logic        dram_ldqm
+
+`ifndef SIMULATION
     ,
-    input  logic [7:0] sim_rx_data,
-    input  logic       sim_rx_valid,
-    output logic [7:0] sim_tx_data,
-    output logic       sim_tx_valid,
+    inout  wire  [15:0] dram_dq
+`else
+    ,
+    input  logic [7:0]  sim_rx_data,
+    input  logic        sim_rx_valid,
+    output logic [7:0]  sim_tx_data,
+    output logic        sim_tx_valid,
     input  logic [11:0] sim_adc_code,
-    output logic       sim_adc_strobe
+    output logic        sim_adc_strobe,
+    input  logic        sim_clk_sdram,
+    input  logic [15:0] sim_dram_dq_in,
+    output logic [15:0] sim_dram_dq_out,
+    output logic        sim_dram_dq_oe
 `endif
 );
-    // Use 25.0 MHz global system clock (40.0 ns period) on MAX 10 silicon for
-    // wide positive setup timing slack across all PVT corners (~5.5x real-time
-    // CW decoding throughput). Keep 1:1 clk_50 in RTL testbenches.
+    // Use 25.0 MHz global system clock (40.0 ns period) on MAX 10 silicon.
+    // Keep 1:1 clk_50 in RTL testbenches (paired with 4x sim_clk_sdram).
 `ifdef SIMULATION
     wire clk_sys = clk_50;
 `else
@@ -60,6 +79,91 @@ module top #(
     end
     wire rst_n = key0_sync[1];
 
+    // -----------------------------------------------------------------------
+    // 100 MHz SDRAM Clocking & Reset Synchronization
+    // -----------------------------------------------------------------------
+    logic        clk_sdram;
+    logic        rst_sdram_n;
+    logic [1:0]  dram_dqm_int;
+    logic [15:0] sdram_dq_in;
+    logic [15:0] sdram_dq_out;
+    logic        sdram_dq_oe;
+
+    assign {dram_udqm, dram_ldqm} = dram_dqm_int;
+
+`ifdef SIMULATION
+    assign clk_sdram       = sim_clk_sdram;
+    assign dram_clk        = ~sim_clk_sdram;
+    assign sdram_dq_in     = sim_dram_dq_in;
+    assign sim_dram_dq_out = sdram_dq_out;
+    assign sim_dram_dq_oe  = sdram_dq_oe;
+
+    logic [1:0] sd_rst_sync;
+    always_ff @(posedge clk_sdram or negedge rst_n) begin
+        if (!rst_n) begin
+            sd_rst_sync <= 2'b00;
+        end else begin
+            sd_rst_sync <= {sd_rst_sync[0], 1'b1};
+        end
+    end
+    assign rst_sdram_n = sd_rst_sync[1];
+`else
+    logic [4:0] sdram_pll_clk;
+    logic       sdram_pll_locked;
+
+    altpll #(
+        .bandwidth_type          ("AUTO"),
+        .clk0_divide_by          (1),
+        .clk0_duty_cycle         (50),
+        .clk0_multiply_by        (2),
+        .clk0_phase_shift        ("0"),
+        .clk1_divide_by          (1),
+        .clk1_duty_cycle         (50),
+        .clk1_multiply_by        (2),
+        .clk1_phase_shift        ("-3000"),
+        .compensate_clock        ("CLK0"),
+        .inclk0_input_frequency  (20000),
+        .intended_device_family  ("MAX 10"),
+        .lpm_hint                ("CBX_MODULE_PREFIX=sdram_pll"),
+        .lpm_type                ("altpll"),
+        .operation_mode          ("NORMAL"),
+        .pll_type                ("AUTO"),
+        .port_areset             ("PORT_UNUSED"),
+        .port_inclk0             ("PORT_USED"),
+        .port_locked             ("PORT_USED"),
+        .port_clk0               ("PORT_USED"),
+        .port_clk1               ("PORT_USED"),
+        .port_clk2               ("PORT_UNUSED"),
+        .port_clk3               ("PORT_UNUSED"),
+        .port_clk4               ("PORT_UNUSED"),
+        .width_clock             (5)
+    ) u_sdram_pll (
+        .inclk  ({1'b0, clk_50}),
+        .clk    (sdram_pll_clk),
+        .locked (sdram_pll_locked)
+    );
+
+    assign clk_sdram = sdram_pll_clk[0];
+    assign dram_clk  = sdram_pll_clk[1];
+
+    wire        sd_arst_n = rst_n && sdram_pll_locked;
+    logic [1:0] sd_rst_sync;
+    always_ff @(posedge clk_sdram or negedge sd_arst_n) begin
+        if (!sd_arst_n) begin
+            sd_rst_sync <= 2'b00;
+        end else begin
+            sd_rst_sync <= {sd_rst_sync[0], 1'b1};
+        end
+    end
+    assign rst_sdram_n = sd_rst_sync[1];
+
+    assign dram_dq     = sdram_dq_oe ? sdram_dq_out : 16'hzzzz;
+    assign sdram_dq_in = dram_dq;
+`endif
+
+    // -----------------------------------------------------------------------
+    // JTAG-UART Link
+    // -----------------------------------------------------------------------
     logic [7:0] rx_data;
     logic       rx_valid;
     logic       rx_ready;
@@ -119,9 +223,6 @@ module top #(
     wire                src_change = src_sync[2] ^ src_sync[1];
     wire                dsp_rst    = soft_rst || src_change;
 
-    // Selected PCM stream -> On-Chip STFT+AGC. The unselected source is
-    // drained (ready = 1) so host pushes never hang and the ADC never flags
-    // overruns while it is not in use.
     wire signed [15:0]  dsp_pcm       = adc_mode ? adc_pcm : pcm_sample;
     wire                dsp_pcm_valid = adc_mode ? adc_pcm_valid : pcm_valid;
     logic               dsp_pcm_ready;
@@ -147,6 +248,24 @@ module top #(
     wire  [63:0]        tcn_stft_hi    = dsp_stft_valid ? dsp_stft_hi : host_stft_hi;
     wire                tcn_stft_valid = dsp_stft_valid || host_stft_valid;
 
+    // SDRAM Controller <-> TCN Core & Loader Buses
+    logic               sdram_init_done;
+    logic               ldr_ready_unused;
+    logic [63:0]        ldr_rdata_unused;
+    logic               ldr_done_unused;
+    logic               tcn_w_rd_req;
+    logic [15:0]        tcn_w_rd_addr;
+    logic [63:0]        tcn_w_rd_data;
+    logic               tcn_w_rd_valid;
+    logic               tcn_arena_valid;
+    logic               tcn_arena_ready;
+    logic               tcn_arena_we;
+    logic [14:0]        tcn_arena_addr;
+    logic [63:0]        tcn_arena_wdata;
+    logic               tcn_arena_zmask;
+    logic [63:0]        tcn_arena_rdata;
+    logic               tcn_arena_done;
+
     logic               tcn_busy;
     logic               tcn_frame_done;
     logic [5:0]         tcn_argmax_id;
@@ -164,9 +283,57 @@ module top #(
         tcn_argmax_id,
         tcn_logit_valid,
         tcn_logit_ch,
-        tcn_logit_val
+        tcn_logit_val,
+        ldr_ready_unused,
+        ldr_rdata_unused,
+        ldr_done_unused
     };
     /* verilator lint_on UNUSEDSIGNAL */
+
+    sdram_ctrl_64b #(
+        .INIT_WAIT_CYCLES (SDRAM_INIT_CYCLES),
+        .REFRESH_INTERVAL (750),
+        .CAS_LATENCY      (3),
+        .READ_CAPTURE_LAT (5),
+        .MAX_WEIGHT_WORDS (35712)
+    ) u_sdram_ctrl (
+        .clk_sys         (clk_sys),
+        .rst_sys_n       (rst_n),
+        .init_done       (sdram_init_done),
+        .ldr_valid       (1'b0),
+        .ldr_ready       (ldr_ready_unused),
+        .ldr_we          (1'b0),
+        .ldr_addr        (16'd0),
+        .ldr_wdata       (64'd0),
+        .ldr_rdata       (ldr_rdata_unused),
+        .ldr_done        (ldr_done_unused),
+        .w_cache_flush   (1'b0),
+        .w_rd_req        (tcn_w_rd_req),
+        .w_rd_addr       (tcn_w_rd_addr),
+        .w_rd_data       (tcn_w_rd_data),
+        .w_rd_valid      (tcn_w_rd_valid),
+        .arena_valid     (tcn_arena_valid),
+        .arena_ready     (tcn_arena_ready),
+        .arena_we        (tcn_arena_we),
+        .arena_addr      (tcn_arena_addr),
+        .arena_wdata     (tcn_arena_wdata),
+        .arena_zero_mask (tcn_arena_zmask),
+        .arena_rdata     (tcn_arena_rdata),
+        .arena_done      (tcn_arena_done),
+        .clk_sdram       (clk_sdram),
+        .rst_sdram_n     (rst_sdram_n),
+        .dram_cke        (dram_cke),
+        .dram_cs_n       (dram_cs_n),
+        .dram_ras_n      (dram_ras_n),
+        .dram_cas_n      (dram_cas_n),
+        .dram_we_n       (dram_we_n),
+        .dram_ba         (dram_ba),
+        .dram_addr       (dram_addr),
+        .dram_dqm        (dram_dqm_int),
+        .dram_dq_in      (sdram_dq_in),
+        .dram_dq_out     (sdram_dq_out),
+        .dram_dq_oe      (sdram_dq_oe)
+    );
 
     cmd_parser u_parser (
         .clk             (clk_sys),
@@ -197,7 +364,7 @@ module top #(
 
     max10_audio_adc #(
         .CMD_DIV     (ADC_CMD_DIV),
-        .ADC_CHANNEL (5'd1)          // DE10-Lite Arduino A0 = ADC1 channel 1
+        .ADC_CHANNEL (5'd1)
     ) u_audio_adc (
         .clk            (clk_sys),
         .rst_n          (rst_n),
@@ -238,9 +405,22 @@ module top #(
         .clk              (clk_sys),
         .rst_n            (rst_n),
         .soft_rst         (dsp_rst),
+        .mem_ready        (sdram_init_done),
         .stft_vec_lo      (tcn_stft_lo),
         .stft_vec_hi      (tcn_stft_hi),
         .stft_valid       (tcn_stft_valid),
+        .w_rd_req         (tcn_w_rd_req),
+        .w_rd_addr        (tcn_w_rd_addr),
+        .w_rd_data        (tcn_w_rd_data),
+        .w_rd_valid       (tcn_w_rd_valid),
+        .arena_valid      (tcn_arena_valid),
+        .arena_ready      (tcn_arena_ready),
+        .arena_we         (tcn_arena_we),
+        .arena_addr       (tcn_arena_addr),
+        .arena_wdata      (tcn_arena_wdata),
+        .arena_zero_mask  (tcn_arena_zmask),
+        .arena_rdata      (tcn_arena_rdata),
+        .arena_done       (tcn_arena_done),
         .busy             (tcn_busy),
         .frame_done       (tcn_frame_done),
         .argmax_id        (tcn_argmax_id),
@@ -265,7 +445,6 @@ module top #(
         .hex5        (hex5)
     );
 
-    // Track most recent STFT peak level from either on-chip DSP or host STFT
     logic [6:0]  active_peak_level;
     logic [23:0] hb_cnt;
 
@@ -306,16 +485,8 @@ module top #(
 
     always_comb begin
         if (sw[9] && sw[8]) begin
-            // SW[9]+SW[8] UP: parser/link internals
-            // 9=pending_f_ack 8=sending_resp 7=has_pending_dec
-            // 6=pushing_a 5=pushing_w 4=tx_ready 3=heartbeat
-            // 2..0=jtag_uart_link state
             ledr = {parser_flags, tx_ready, hb_cnt[23], link_state};
         end else if (sw[8]) begin
-            // SW[8] UP alone: A0 audio input status
-            // 9=ADC PLL locked 8=ADC sample heartbeat 7=PCM overrun (sticky)
-            // 6=gain clip (sticky) 5..0=A0 peak level, -36..-6 dBFS in 6 dB
-            // steps (independent of the SW[4:2] gain)
             ledr = {
                 adc_pll_locked,
                 adc_alive,
@@ -324,14 +495,14 @@ module top #(
                 adc_level
             };
         end else if (sw[9]) begin
-            // Diagnostic view when SW[9] is UP: live pipeline busy/ready flags
             ledr = {
                 rx_ready,
                 dsp_busy,
                 tcn_busy,
                 pcm_valid,
                 pcm_ready,
-                hb_cnt[23:19]
+                sdram_init_done,
+                hb_cnt[23:20]
             };
         end else begin
             ledr[0] = (active_peak_level >= 7'd16) ? 1'b1 : hb_cnt[23];

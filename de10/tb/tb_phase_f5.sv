@@ -23,8 +23,10 @@ module tb_phase_f5;
     localparam int  UP       = 25;
 
     logic clk;
+    logic clk_sdram;
     logic rst_n;
-    always #10 clk = ~clk;
+    always #10  clk       = ~clk;
+    always #2.5 clk_sdram = ~clk_sdram;
 
     // ------------------------------------------------------------------
     // Part 1 DUT
@@ -156,28 +158,76 @@ module tb_phase_f5;
                       t_hex5, t_hs, t_vs, t_r, t_g, t_b, t_tx_data, t_tx_valid};
     /* verilator lint_on UNUSEDSIGNAL */
 
-    top #(.ADC_CMD_DIV(50)) u_top (
-        .clk_50         (clk),
-        .key_n          (t_key_n),
-        .sw             (t_sw),
-        .ledr           (t_ledr),
-        .hex0           (t_hex0),
-        .hex1           (t_hex1),
-        .hex2           (t_hex2),
-        .hex3           (t_hex3),
-        .hex4           (t_hex4),
-        .hex5           (t_hex5),
-        .vga_hs         (t_hs),
-        .vga_vs         (t_vs),
-        .vga_r          (t_r),
-        .vga_g          (t_g),
-        .vga_b          (t_b),
-        .sim_rx_data    (8'd0),
-        .sim_rx_valid   (1'b0),
-        .sim_tx_data    (t_tx_data),
-        .sim_tx_valid   (t_tx_valid),
-        .sim_adc_code   (t_code),
-        .sim_adc_strobe (t_strobe)
+    logic        t_dram_clk, t_cke, t_cs_n, t_ras_n, t_cas_n, t_we_n;
+    logic [1:0]  t_ba;
+    logic [12:0] t_addr;
+    logic        t_udqm, t_ldqm;
+    logic [15:0] t_ctrl_dq, t_chip_dq;
+    logic        t_ctrl_oe, t_chip_oe;
+    wire  [15:0] t_bus_dq = t_ctrl_oe ? t_ctrl_dq
+                          : (t_chip_oe ? t_chip_dq : 16'hFFFF);
+
+    top #(
+        .ADC_CMD_DIV       (125),
+        .SDRAM_INIT_CYCLES (64)
+    ) u_top (
+        .clk_50          (clk),
+        .key_n           (t_key_n),
+        .sw              (t_sw),
+        .ledr            (t_ledr),
+        .hex0            (t_hex0),
+        .hex1            (t_hex1),
+        .hex2            (t_hex2),
+        .hex3            (t_hex3),
+        .hex4            (t_hex4),
+        .hex5            (t_hex5),
+        .vga_hs          (t_hs),
+        .vga_vs          (t_vs),
+        .vga_r           (t_r),
+        .vga_g           (t_g),
+        .vga_b           (t_b),
+        .dram_clk        (t_dram_clk),
+        .dram_cke        (t_cke),
+        .dram_cs_n       (t_cs_n),
+        .dram_ras_n      (t_ras_n),
+        .dram_cas_n      (t_cas_n),
+        .dram_we_n       (t_we_n),
+        .dram_ba         (t_ba),
+        .dram_addr       (t_addr),
+        .dram_udqm       (t_udqm),
+        .dram_ldqm       (t_ldqm),
+        .sim_rx_data     (8'd0),
+        .sim_rx_valid    (1'b0),
+        .sim_tx_data     (t_tx_data),
+        .sim_tx_valid    (t_tx_valid),
+        .sim_adc_code    (t_code),
+        .sim_adc_strobe  (t_strobe),
+        .sim_clk_sdram   (clk_sdram),
+        .sim_dram_dq_in  (t_bus_dq),
+        .sim_dram_dq_out (t_ctrl_dq),
+        .sim_dram_dq_oe  (t_ctrl_oe)
+    );
+
+    sim_is42s16320d #(
+        .ROWS_IMPL   (256),
+        .PRELOAD_HEX ("rom/weights_sdram_16b.hex")
+    ) u_top_sdram (
+        .dram_clk      (t_dram_clk),
+        .dram_cke      (t_cke),
+        .dram_cs_n     (t_cs_n),
+        .dram_ras_n    (t_ras_n),
+        .dram_cas_n    (t_cas_n),
+        .dram_we_n     (t_we_n),
+        .dram_ba       (t_ba),
+        .dram_addr     (t_addr),
+        .dram_dqm      ({t_udqm, t_ldqm}),
+        .dram_dq_in    (t_bus_dq),
+        .dram_dq_out   (t_chip_dq),
+        .dram_dq_oe    (t_chip_oe),
+        /* verilator lint_off PINCONNECTEMPTY */
+        .refresh_count (),
+        .mrs_done      ()
+        /* verilator lint_on PINCONNECTEMPTY */
     );
 
     logic [15:0] golden_pcm16 [0:NUM_PCM - 1];
@@ -225,7 +275,7 @@ module tb_phase_f5;
     real amp_ref, amp, mean;
 
     initial begin
-        clk = 1'b0; rst_n = 1'b0; errors = 0;
+        clk = 1'b0; clk_sdram = 1'b0; rst_n = 1'b0; errors = 0;
         u_clear = 1'b0; u_gain = 3'd0; u_pcm_ready = 1'b1; u_code = 12'd2048;
         raw_n = 0; meas_clr = 1'b0;
         sig_freq = 700.0; sig_amp = 1000.0; sig_dc = 100.0; probe_freq = 700.0;
@@ -277,6 +327,7 @@ module tb_phase_f5;
         $display("Part 2: top.sv SW[0]=1 A0 audio -> decoded text");
         t_sw = 10'b0000000001;
         t_key_n = 2'b11;
+        while (!u_top.sdram_init_done) @(posedge clk);
         repeat (100) @(posedge clk);
         t_play = 1'b1;
         // whole clip + 0.3 s of trailing silence at 200 kHz raw rate

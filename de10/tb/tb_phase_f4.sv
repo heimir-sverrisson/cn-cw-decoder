@@ -14,10 +14,12 @@
 module tb_phase_f4;
     localparam int NUM_FRAMES       = 512;
     localparam int NUM_PCM_SAMPLES  = 128 + (NUM_FRAMES - 1) * 64; // 32,832
-    localparam int TOP_CHECK_FRAMES = 210;
-    localparam int TOP_PCM_SAMPLES  = 128 + (TOP_CHECK_FRAMES - 1) * 64; // 13,504
+    localparam int TOP_CHECK_FRAMES = 220;
+    localparam int TOP_PCM_SAMPLES  = 128 + (TOP_CHECK_FRAMES - 1) * 64; // 14,144
 
     logic               clk;
+    logic               clk_sdram;
+    wire                d_dram_clk = ~clk_sdram;
     logic               rst_n;
     logic               soft_rst;
 
@@ -69,7 +71,8 @@ module tb_phase_f4;
     };
     /* verilator lint_on UNUSEDSIGNAL */
 
-    always #10 clk = ~clk;
+    always #10  clk       = ~clk;
+    always #2.5 clk_sdram = ~clk_sdram;
 
     cw_stft_agc u_dsp (
         .clk             (clk),
@@ -86,13 +89,106 @@ module tb_phase_f4;
         .stft_valid      (dsp_stft_valid)
     );
 
+    logic        d_init_done;
+    logic        d_w_rd_req, d_w_rd_valid;
+    logic [15:0] d_w_rd_addr;
+    logic [63:0] d_w_rd_data;
+    logic        d_arena_valid, d_arena_ready, d_arena_we, d_arena_zmask, d_arena_done;
+    logic [14:0] d_arena_addr;
+    logic [63:0] d_arena_wdata, d_arena_rdata;
+    logic        d_cke, d_cs_n, d_ras_n, d_cas_n, d_we_n;
+    logic [1:0]  d_ba, d_dqm;
+    logic [12:0] d_addr;
+    logic [15:0] d_ctrl_dq, d_chip_dq;
+    logic        d_ctrl_oe, d_chip_oe;
+    wire  [15:0] d_bus_dq = d_ctrl_oe ? d_ctrl_dq : (d_chip_oe ? d_chip_dq : 16'hFFFF);
+
+    sdram_ctrl_64b #(
+        .INIT_WAIT_CYCLES (64),
+        .MAX_WEIGHT_WORDS (35712)
+    ) u_direct_sdram_ctrl (
+        .clk_sys         (clk),
+        .rst_sys_n       (rst_n),
+        .init_done       (d_init_done),
+        .ldr_valid       (1'b0),
+        /* verilator lint_off PINCONNECTEMPTY */
+        .ldr_ready       (),
+        .ldr_rdata       (),
+        .ldr_done        (),
+        /* verilator lint_on PINCONNECTEMPTY */
+        .ldr_we          (1'b0),
+        .ldr_addr        (16'd0),
+        .ldr_wdata       (64'd0),
+        .w_cache_flush   (1'b0),
+        .w_rd_req        (d_w_rd_req),
+        .w_rd_addr       (d_w_rd_addr),
+        .w_rd_data       (d_w_rd_data),
+        .w_rd_valid      (d_w_rd_valid),
+        .arena_valid     (d_arena_valid),
+        .arena_ready     (d_arena_ready),
+        .arena_we        (d_arena_we),
+        .arena_addr      (d_arena_addr),
+        .arena_wdata     (d_arena_wdata),
+        .arena_zero_mask (d_arena_zmask),
+        .arena_rdata     (d_arena_rdata),
+        .arena_done      (d_arena_done),
+        .clk_sdram       (clk_sdram),
+        .rst_sdram_n     (rst_n),
+        .dram_cke        (d_cke),
+        .dram_cs_n       (d_cs_n),
+        .dram_ras_n      (d_ras_n),
+        .dram_cas_n      (d_cas_n),
+        .dram_we_n       (d_we_n),
+        .dram_ba         (d_ba),
+        .dram_addr       (d_addr),
+        .dram_dqm        (d_dqm),
+        .dram_dq_in      (d_bus_dq),
+        .dram_dq_out     (d_ctrl_dq),
+        .dram_dq_oe      (d_ctrl_oe)
+    );
+
+    sim_is42s16320d #(
+        .ROWS_IMPL   (256),
+        .PRELOAD_HEX ("rom/weights_sdram_16b.hex")
+    ) u_direct_sdram (
+        .dram_clk      (d_dram_clk),
+        .dram_cke      (d_cke),
+        .dram_cs_n     (d_cs_n),
+        .dram_ras_n    (d_ras_n),
+        .dram_cas_n    (d_cas_n),
+        .dram_we_n     (d_we_n),
+        .dram_ba       (d_ba),
+        .dram_addr     (d_addr),
+        .dram_dqm      (d_dqm),
+        .dram_dq_in    (d_bus_dq),
+        .dram_dq_out   (d_chip_dq),
+        .dram_dq_oe    (d_chip_oe),
+        /* verilator lint_off PINCONNECTEMPTY */
+        .refresh_count (),
+        .mrs_done      ()
+        /* verilator lint_on PINCONNECTEMPTY */
+    );
+
     cw_tcn_core u_tcn (
         .clk              (clk),
         .rst_n            (rst_n),
         .soft_rst         (soft_rst),
+        .mem_ready        (d_init_done),
         .stft_vec_lo      (dsp_stft_lo),
         .stft_vec_hi      (dsp_stft_hi),
         .stft_valid       (dsp_stft_valid),
+        .w_rd_req         (d_w_rd_req),
+        .w_rd_addr        (d_w_rd_addr),
+        .w_rd_data        (d_w_rd_data),
+        .w_rd_valid       (d_w_rd_valid),
+        .arena_valid      (d_arena_valid),
+        .arena_ready      (d_arena_ready),
+        .arena_we         (d_arena_we),
+        .arena_addr       (d_arena_addr),
+        .arena_wdata      (d_arena_wdata),
+        .arena_zero_mask  (d_arena_zmask),
+        .arena_rdata      (d_arena_rdata),
+        .arena_done       (d_arena_done),
         .busy             (tcn_busy),
         .frame_done       (tcn_frame_done),
         .argmax_id        (tcn_argmax_id),
@@ -103,29 +199,75 @@ module tb_phase_f4;
         .head_logit_val   (tcn_logit_val)
     );
 
-    top u_top (
-        .clk_50       (clk),
-        .key_n        (top_key_n),
-        .sw           (top_sw),
-        .ledr         (top_ledr),
-        .hex0         (top_hex0),
-        .hex1         (top_hex1),
-        .hex2         (top_hex2),
-        .hex3         (top_hex3),
-        .hex4         (top_hex4),
-        .hex5         (top_hex5),
-        .vga_hs       (top_vga_hs),
-        .vga_vs       (top_vga_vs),
-        .vga_r        (top_vga_r),
-        .vga_g        (top_vga_g),
-        .vga_b        (top_vga_b),
-        .sim_rx_data  (sim_rx_data),
-        .sim_rx_valid (sim_rx_valid),
-        .sim_tx_data  (sim_tx_data),
-        .sim_tx_valid (sim_tx_valid),
-        .sim_adc_code   (12'd2048),
+    logic        t_dram_clk, t_cke, t_cs_n, t_ras_n, t_cas_n, t_we_n;
+    logic [1:0]  t_ba;
+    logic [12:0] t_addr;
+    logic        t_udqm, t_ldqm;
+    logic [15:0] t_ctrl_dq, t_chip_dq;
+    logic        t_ctrl_oe, t_chip_oe;
+    wire  [15:0] t_bus_dq = t_ctrl_oe ? t_ctrl_dq : (t_chip_oe ? t_chip_dq : 16'hFFFF);
+
+    top #(
+        .SDRAM_INIT_CYCLES (64)
+    ) u_top (
+        .clk_50          (clk),
+        .key_n           (top_key_n),
+        .sw              (top_sw),
+        .ledr            (top_ledr),
+        .hex0            (top_hex0),
+        .hex1            (top_hex1),
+        .hex2            (top_hex2),
+        .hex3            (top_hex3),
+        .hex4            (top_hex4),
+        .hex5            (top_hex5),
+        .vga_hs          (top_vga_hs),
+        .vga_vs          (top_vga_vs),
+        .vga_r           (top_vga_r),
+        .vga_g           (top_vga_g),
+        .vga_b           (top_vga_b),
+        .dram_clk        (t_dram_clk),
+        .dram_cke        (t_cke),
+        .dram_cs_n       (t_cs_n),
+        .dram_ras_n      (t_ras_n),
+        .dram_cas_n      (t_cas_n),
+        .dram_we_n       (t_we_n),
+        .dram_ba         (t_ba),
+        .dram_addr       (t_addr),
+        .dram_udqm       (t_udqm),
+        .dram_ldqm       (t_ldqm),
+        .sim_rx_data     (sim_rx_data),
+        .sim_rx_valid    (sim_rx_valid),
+        .sim_tx_data     (sim_tx_data),
+        .sim_tx_valid    (sim_tx_valid),
+        .sim_adc_code    (12'd2048),
         /* verilator lint_off PINCONNECTEMPTY */
-        .sim_adc_strobe ()
+        .sim_adc_strobe  (),
+        /* verilator lint_on PINCONNECTEMPTY */
+        .sim_clk_sdram   (clk_sdram),
+        .sim_dram_dq_in  (t_bus_dq),
+        .sim_dram_dq_out (t_ctrl_dq),
+        .sim_dram_dq_oe  (t_ctrl_oe)
+    );
+
+    sim_is42s16320d #(
+        .ROWS_IMPL   (256),
+        .PRELOAD_HEX ("rom/weights_sdram_16b.hex")
+    ) u_top_sdram (
+        .dram_clk      (t_dram_clk),
+        .dram_cke      (t_cke),
+        .dram_cs_n     (t_cs_n),
+        .dram_ras_n    (t_ras_n),
+        .dram_cas_n    (t_cas_n),
+        .dram_we_n     (t_we_n),
+        .dram_ba       (t_ba),
+        .dram_addr     (t_addr),
+        .dram_dqm      ({t_udqm, t_ldqm}),
+        .dram_dq_in    (t_bus_dq),
+        .dram_dq_out   (t_chip_dq),
+        .dram_dq_oe    (t_chip_oe),
+        /* verilator lint_off PINCONNECTEMPTY */
+        .refresh_count (),
+        .mrs_done      ()
         /* verilator lint_on PINCONNECTEMPTY */
     );
 
@@ -283,7 +425,7 @@ module tb_phase_f4;
             while (!u_top.rx_ready) begin
                 @(negedge clk);
                 guard = guard + 1;
-                if (guard > 100000) begin
+                if (guard > 400000) begin
                     $display("FAIL: u_top.rx_ready timeout");
                     $fatal(1);
                 end
@@ -332,6 +474,7 @@ module tb_phase_f4;
         int p_idx;
 
         clk            = 1'b0;
+        clk_sdram      = 1'b0;
         rst_n          = 1'b0;
         soft_rst       = 1'b0;
         pcm_in         = 16'sd0;
@@ -352,6 +495,7 @@ module tb_phase_f4;
         repeat (8) @(negedge clk);
         rst_n     = 1'b1;
         top_key_n = 2'b11;
+        while (!d_init_done || !u_top.sdram_init_done) @(posedge clk);
         mon_en    = 1'b1;
         repeat (6) @(negedge clk);
 
@@ -363,7 +507,7 @@ module tb_phase_f4;
             while (!pcm_ready) begin
                 @(negedge clk);
                 wait_c = wait_c + 1;
-                if (wait_c > 100000) begin
+                if (wait_c > 400000) begin
                     $display("FAIL: pcm_ready timeout at sample %0d", s);
                     $fatal(1);
                 end
@@ -379,7 +523,7 @@ module tb_phase_f4;
         while (tcn_frame_idx < NUM_FRAMES) begin
             @(posedge clk);
             wait_c = wait_c + 1;
-            if (wait_c > 100000) begin
+            if (wait_c > 400000) begin
                 $display("FAIL: timeout waiting for final frame 511");
                 $fatal(1);
             end
@@ -419,7 +563,7 @@ module tb_phase_f4;
         while (!top_ping_seen) begin
             @(posedge clk);
             wait_c = wait_c + 1;
-            if (wait_c > 100000) begin
+            if (wait_c > 400000) begin
                 $display("FAIL: timeout waiting for top.sv PING barrier");
                 $fatal(1);
             end

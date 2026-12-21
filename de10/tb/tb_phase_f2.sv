@@ -9,36 +9,85 @@ module tb_phase_f2;
     logic       vga_hs, vga_vs;
     logic [3:0] vga_r, vga_g, vga_b;
 
-    logic [7:0] sim_rx_data  = 8'd0;
-    logic       sim_rx_valid = 1'b0;
+    logic [7:0] sim_rx_data   = 8'd0;
+    logic       sim_rx_valid  = 1'b0;
     logic [7:0] sim_tx_data;
     logic       sim_tx_valid;
+    logic       sim_clk_sdram = 1'b0;
 
-    always #10 clk_50 = ~clk_50;
+    logic        dram_clk, dram_cke, dram_cs_n, dram_ras_n, dram_cas_n, dram_we_n;
+    logic [1:0]  dram_ba;
+    logic [12:0] dram_addr;
+    logic        dram_udqm, dram_ldqm;
+    logic [15:0] ctrl_dq_out, chip_dq_out;
+    logic        ctrl_dq_oe, chip_dq_oe;
+    wire  [15:0] bus_dq = ctrl_dq_oe ? ctrl_dq_out
+                        : (chip_dq_oe ? chip_dq_out : 16'hFFFF);
 
-    top dut (
-        .clk_50       (clk_50),
-        .key_n        (key_n),
-        .sw           (sw),
-        .ledr         (ledr),
-        .hex0         (hex0),
-        .hex1         (hex1),
-        .hex2         (hex2),
-        .hex3         (hex3),
-        .hex4         (hex4),
-        .hex5         (hex5),
-        .vga_hs       (vga_hs),
-        .vga_vs       (vga_vs),
-        .vga_r        (vga_r),
-        .vga_g        (vga_g),
-        .vga_b        (vga_b),
-        .sim_rx_data  (sim_rx_data),
-        .sim_rx_valid (sim_rx_valid),
-        .sim_tx_data  (sim_tx_data),
-        .sim_tx_valid (sim_tx_valid),
-        .sim_adc_code   (12'd2048),
+    always #10  clk_50        = ~clk_50;
+    always #2.5 sim_clk_sdram = ~sim_clk_sdram;
+
+    top #(
+        .SDRAM_INIT_CYCLES (64)
+    ) dut (
+        .clk_50          (clk_50),
+        .key_n           (key_n),
+        .sw              (sw),
+        .ledr            (ledr),
+        .hex0            (hex0),
+        .hex1            (hex1),
+        .hex2            (hex2),
+        .hex3            (hex3),
+        .hex4            (hex4),
+        .hex5            (hex5),
+        .vga_hs          (vga_hs),
+        .vga_vs          (vga_vs),
+        .vga_r           (vga_r),
+        .vga_g           (vga_g),
+        .vga_b           (vga_b),
+        .dram_clk        (dram_clk),
+        .dram_cke        (dram_cke),
+        .dram_cs_n       (dram_cs_n),
+        .dram_ras_n      (dram_ras_n),
+        .dram_cas_n      (dram_cas_n),
+        .dram_we_n       (dram_we_n),
+        .dram_ba         (dram_ba),
+        .dram_addr       (dram_addr),
+        .dram_udqm       (dram_udqm),
+        .dram_ldqm       (dram_ldqm),
+        .sim_rx_data     (sim_rx_data),
+        .sim_rx_valid    (sim_rx_valid),
+        .sim_tx_data     (sim_tx_data),
+        .sim_tx_valid    (sim_tx_valid),
+        .sim_adc_code    (12'd2048),
         /* verilator lint_off PINCONNECTEMPTY */
-        .sim_adc_strobe ()
+        .sim_adc_strobe  (),
+        /* verilator lint_on PINCONNECTEMPTY */
+        .sim_clk_sdram   (sim_clk_sdram),
+        .sim_dram_dq_in  (bus_dq),
+        .sim_dram_dq_out (ctrl_dq_out),
+        .sim_dram_dq_oe  (ctrl_dq_oe)
+    );
+
+    sim_is42s16320d #(
+        .ROWS_IMPL   (256),
+        .PRELOAD_HEX ("rom/weights_sdram_16b.hex")
+    ) u_sdram (
+        .dram_clk      (dram_clk),
+        .dram_cke      (dram_cke),
+        .dram_cs_n     (dram_cs_n),
+        .dram_ras_n    (dram_ras_n),
+        .dram_cas_n    (dram_cas_n),
+        .dram_we_n     (dram_we_n),
+        .dram_ba       (dram_ba),
+        .dram_addr     (dram_addr),
+        .dram_dqm      ({dram_udqm, dram_ldqm}),
+        .dram_dq_in    (bus_dq),
+        .dram_dq_out   (chip_dq_out),
+        .dram_dq_oe    (chip_dq_oe),
+        /* verilator lint_off PINCONNECTEMPTY */
+        .refresh_count (),
+        .mrs_done      ()
         /* verilator lint_on PINCONNECTEMPTY */
     );
 
@@ -69,13 +118,13 @@ module tb_phase_f2;
             @(posedge clk_50);
             sim_rx_valid <= 1'b0;
 
-            // Wait until newline-terminated response arrives (up to 60k cyc)
+            // Wait until newline-terminated response arrives (up to 250k cyc)
             wait_cyc = 0;
-            while (wait_cyc < 60000) begin
+            while (wait_cyc < 250000) begin
                 @(posedge clk_50);
                 wait_cyc = wait_cyc + 1;
                 if (sim_tx_valid && sim_tx_data == 8'h0A) begin
-                    wait_cyc = 60000;
+                    wait_cyc = 250000;
                 end
             end
             repeat (4) @(posedge clk_50);
@@ -106,6 +155,7 @@ module tb_phase_f2;
         key_n[0] = 1'b0;
         repeat (6) @(posedge clk_50);
         key_n[0] = 1'b1;
+        while (!dut.sdram_init_done) @(posedge clk_50);
         repeat (6) @(posedge clk_50);
 
         // Initial banner on HEX5..HEX0 should be "DE10  ":

@@ -7,9 +7,9 @@
 //   - Models exact CAS=2/3 read pipeline & BL=1/2/4/8 burst sequencing
 //   - Supports optional Bank 0 $readmemh preload for fast TCN RTL testbenches
 module sim_is42s16320d #(
-    parameter int    ROWS_IMPL    = 512,  // 512 rows/bank = 4 MiB total sim RAM
-    parameter string PRELOAD_HEX  = "",
-    parameter int    PRELOAD_LEN  = 142848
+    parameter int ROWS_IMPL   = 512,  // 512 rows/bank = 4 MiB total sim RAM
+    parameter     PRELOAD_HEX = "",
+    parameter int PRELOAD_LEN = 142848
 ) (
     input  logic        dram_clk,
     input  logic        dram_cke,

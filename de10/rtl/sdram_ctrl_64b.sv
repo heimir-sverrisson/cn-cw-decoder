@@ -671,7 +671,11 @@ module sdram_ctrl_64b #(
                 SD_CMD_ACT: begin
                     // 1 NOP wait cycle gives 20 ns ACT -> RD/WR (>= tRCD 15 ns)
                     sd_timer <= 16'd0;
-                    sd_state <= lat_we ? SD_CMD_WRITE : SD_CMD_READ;
+                    if (lat_we) begin
+                        sd_state <= SD_CMD_WRITE;
+                    end else begin
+                        sd_state <= SD_CMD_READ;
+                    end
                 end
 
                 SD_CMD_WRITE: begin
