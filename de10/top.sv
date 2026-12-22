@@ -117,7 +117,7 @@ module top #(
     // Unified PLL_1 (500 MHz VCO from 50 MHz PIN_P11):
     //   C0 (clk[0]) =  10.0 MHz (  0 ps) -> dedicated hard route to ADC1
     //   C1 (clk[1]) = 100.0 MHz (  0 ps) -> internal clk_sdram (compensated)
-    //   C2 (clk[2]) = 100.0 MHz (-3000 ps) -> external dram_clk (PIN_L14)
+    //   C2 (clk[2]) = 100.0 MHz (-2500 ps) -> external dram_clk (PIN_L14)
     altpll #(
         .bandwidth_type          ("AUTO"),
         .clk0_divide_by          (5),
@@ -131,7 +131,7 @@ module top #(
         .clk2_divide_by          (1),
         .clk2_duty_cycle         (50),
         .clk2_multiply_by        (2),
-        .clk2_phase_shift        ("-3000"),
+        .clk2_phase_shift        ("-2500"),
         .compensate_clock        ("CLK1"),
         .inclk0_input_frequency  (20000),
         .intended_device_family  ("MAX 10"),
@@ -323,14 +323,11 @@ module top #(
     };
     /* verilator lint_on UNUSEDSIGNAL */
 
-`ifdef SIMULATION
+    // JEDEC CL=3 SDR SDRAM registers READ on dram_clk T0 (~9-10 ns) and
+    // launches D0 from T2 (~29-30 ns) + tAC (<=5.4 ns), landing D0 cleanly
+    // ahead of clk_sdram Edge 4 (40 ns) for dq_in_reg capture -> consumed on
+    // Edge 5 (READ_CAPTURE_LAT = 5 in both RTL simulation and MAX 10 silicon).
     localparam int HW_SDRAM_READ_LAT = 5;
-`else
-    // On MAX 10 silicon, altpll clk1 (-3.0 ns) + PIN_L14 pad delay (~3.3 ns)
-    // latches READ on the +10.3 ns edge; CAS=3 + tAC (5.4 ns) + input buffer
-    // lands D0 cleanly ahead of clk_sdram Edge 5 (50 ns) -> consumed on Edge 6.
-    localparam int HW_SDRAM_READ_LAT = 6;
-`endif
 
     sdram_ctrl_64b #(
         .INIT_WAIT_CYCLES (SDRAM_INIT_CYCLES),

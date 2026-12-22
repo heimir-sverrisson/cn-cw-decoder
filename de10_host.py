@@ -38,7 +38,7 @@ PCM_BLOCK_SAMPLES: Final[int] = 24
 FAST_PCM_SYNC_BLOCKS: Final[int] = 8
 FAST_STFT_SYNC_FRAMES: Final[int] = 16
 MODEL_BLOCK_WORDS: Final[int] = 12
-MODEL_SYNC_LINES: Final[int] = 8
+MODEL_SYNC_LINES: Final[int] = 24
 DEFAULT_UFM_HEX_PATH: Final[Path] = Path("de10/rom/weights_ufm_32b.hex")
 DEFAULT_TAIL_SECONDS: Final[float] = 1.0
 

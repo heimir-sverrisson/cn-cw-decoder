@@ -39,7 +39,7 @@ xychart-beta
 ### Key Takeaways
 1. **4× Larger Neural Model (`294k` Params, `16.34 s` RF, `3.16%` CER)**: Doubling channel width from `C = 64` to `C = 128` and adding dilation `d = 128` (`8` blocks / `34` conv layers) reduces overall quantized streaming CER by **42% relatively (`5.45% → 3.16%`)** and cuts slow `5–12 WPM` Morse error by **`4.06×` (`40.76% → 10.05%`)**.
 2. **Zero-ERAM Standalone `.pof` Boot (`70.0%` UFM, `38.5%` M9K, `0.82%` SDRAM)**: Mapping the four tiny constant DSP/font tables (~`3.4 KiB`) to LUT logic eliminates Quartus ERAM flash partitioning, unlocking the full **`448 KiB` MAX 10 UFM** for the `313.45 KiB` `"CW12"` weight/bias/descriptor image while freeing **`112` on-chip M9K blocks**.
-3. **Full Sign-Off Timing Closure (`0.000 ns` TNS Across All Corners)**: Unified `PLL_1` (`500 MHz` VCO) drives `ADC1` (`10 MHz` on `C0`), internal `clk_sdram` (`100 MHz`, **`109.75 MHz` worst-case `85 °C` Fmax**, `+0.888 ns` setup slack), and external `dram_clk` (`100 MHz` `-3.0 ns`, `+3.733 ns` setup / `+2.569 ns` hold slack), while `clk_25` achieves **`40.61 MHz` `85 °C` Fmax** (`+15.377 ns` setup slack) and completes all `285,696` MACs/frame in **`4.70 ms` (`58.8%` of the `8.00 ms` hop)**.
+3. **Full Sign-Off Timing Closure (`0.000 ns` TNS Across All Corners)**: Unified `PLL_1` (`500 MHz` VCO) drives `ADC1` (`10 MHz` on `C0`), internal `clk_sdram` (`100 MHz`, **`108.03 MHz` worst-case `85 °C` Fmax**, `+0.743 ns` setup slack), and external `dram_clk` (`100 MHz` `-2.5 ns`, `+4.233 ns` setup / `+2.069 ns` hold slack), while `clk_25` achieves **`45.02 MHz` `85 °C` Fmax** (`+16.057 ns` setup slack) and completes all `285,696` MACs/frame in **`4.70 ms` (`58.8%` of the `8.00 ms` hop)**.
 
 ---
 
@@ -214,12 +214,12 @@ Out of **`360` user-capable I/O pins** on the `484-FBGA` package, **`124` User R
 
 | Clock Domain | Target Freq. (Period) | Worst-Case `85 °C` `Fmax` | Worst Setup Slack (`85 °C`) | Worst Hold Slack (All Corners) | Total Negative Slack (TNS) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **`clk_25`** (Core DSP, `C=128` TCN, UFM, VGA) | `25.00 MHz` (`40.000 ns`) | **`40.61 MHz`** (`43.73 MHz` @ `0 °C`) | `+15.377 ns` | `+0.052 ns` (`Fast 0 °C`) | **`0.000 ns`** |
-| **`pll1\|clk[1]`** (`clk_sdram` Controller & Read Capture) | `100.00 MHz` (`10.000 ns`) | **`109.75 MHz`** (`120.06 MHz` @ `0 °C`) | `+0.888 ns` | `+0.159 ns` (`Fast 0 °C`) | **`0.000 ns`** |
-| **`dram_clk_pin`** (`PIN_L14`, `-3.0 ns` External SDRAM I/O) | `100.00 MHz` (`10.000 ns`) | — *(External SDRAM bus)* | `+3.733 ns` (`Fast 0 °C`) | `+2.569 ns` (`Fast 0 °C`) | **`0.000 ns`** |
+| **`clk_25`** (Core DSP, `C=128` TCN, UFM, VGA) | `25.00 MHz` (`40.000 ns`) | **`45.02 MHz`** | `+16.057 ns` | `+0.089 ns` (`Fast 0 °C`) | **`0.000 ns`** |
+| **`pll1\|clk[1]`** (`clk_sdram` Controller & Read Capture) | `100.00 MHz` (`10.000 ns`) | **`108.03 MHz`** | `+0.743 ns` | `+0.159 ns` (`Fast 0 °C`) | **`0.000 ns`** |
+| **`dram_clk_pin`** (`PIN_L14`, `-2.5 ns` External SDRAM I/O) | `100.00 MHz` (`10.000 ns`) | — *(External SDRAM bus)* | `+4.233 ns` (`Fast 0 °C`) | `+2.069 ns` (`Fast 0 °C`) | **`0.000 ns`** |
 | **`pll1\|clk[0]`** (`PLL_1` `C0` Modular ADC SAR) | `10.00 MHz` (`100.000 ns`) | — *(Async CDC in ADC IP)* | — | Min pulse width `+44.575 ns` | **`0.000 ns`** |
-| **`clk_50`** (Input Osc. & `÷2` Divider) | `50.00 MHz` (`20.000 ns`) | — | `+15.871 ns` | `+1.574 ns` (`Fast 0 °C`) | **`0.000 ns`** |
-| **`altera_reserved_tck`** (USB-Blaster JTAG) | `10.00 MHz` (`100.000 ns`) | **`131.75 MHz`** (`143.02 MHz` @ `0 °C`) | `+46.205 ns` | `+0.147 ns` (`Fast 0 °C`) | **`0.000 ns`** |
+| **`clk_50`** (Input Osc. & `÷2` Divider) | `50.00 MHz` (`20.000 ns`) | — | `+15.875 ns` | `+1.572 ns` (`Fast 0 °C`) | **`0.000 ns`** |
+| **`altera_reserved_tck`** (USB-Blaster JTAG) | `10.00 MHz` (`100.000 ns`) | **`134.23 MHz`** | `+46.275 ns` | `+0.148 ns` (`Fast 0 °C`) | **`0.000 ns`** |
 
 ### 7.2 Real-Time Compute Duty Cycle (`200,000` Cycles per `8.00 ms` Audio Hop @ `25.0 MHz`)
 
