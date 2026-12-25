@@ -23,10 +23,21 @@ from cw_dataset_builder import (
 )
 from cw_features import CwFrontendConfig, StreamingCwFrontend
 from cw_tokenizer import CwTokenizer
-from morse_generator import AudioSpan, MorseCodeGenerator
+from morse_generator import AudioSpan, MorseCodeGenerator, PartyConfig
 from wav_spectrogram import load_wav_mono
 
 TRAILING_TAIL_SECONDS: Final[float] = 0.35
+OTF_PROSIGN_INJECT_PROB: Final[float] = 0.65
+OTF_PROSIGN_TURNS: Final[tuple[str, ...]] = (
+    "PSE <AS>",
+    "QRX <AS>",
+    "QRX PSE <AS>",
+    "<AS>",
+    "R <AS>",
+    "= <BK>",
+    "= <BK> +",
+    "<BK> GA <KN>",
+)
 
 
 @dataclass(frozen=True)
@@ -246,9 +257,7 @@ class CwWindowDataset(Dataset[WindowSample]):
             max_window_s=self._cfg.max_window_s,
             rng=rng,
         )
-        transcript = " ".join(
-            s.text for s in rec.spans[start_idx : end_idx + 1]
-        )
+        win_spans = rec.spans[start_idx : end_idx + 1]
 
         use_otf = (
             rng is not None
@@ -256,11 +265,13 @@ class CwWindowDataset(Dataset[WindowSample]):
             and float(rng.random()) < self._cfg.on_the_fly_prob
         )
         if use_otf and rng is not None:
-            audio, wpm, snr_db = self._synthesize_on_the_fly(
-                transcript=transcript,
+            audio, transcript, wpm, snr_db = self._synthesize_on_the_fly(
+                window_spans=win_spans,
+                rec_wpm=rec.wpm,
                 rng=rng,
             )
         else:
+            transcript = " ".join(s.text for s in win_spans)
             wav_path = self._dataset_root / rec.audio_path
             rate, full_audio = load_wav_mono(wav_path)
             if rate != self._fe_cfg.sample_rate:
@@ -294,31 +305,108 @@ class CwWindowDataset(Dataset[WindowSample]):
 
     def _synthesize_on_the_fly(
         self,
-        transcript: str,
+        window_spans: Sequence[AudioSpan],
+        rec_wpm: float,
         rng: np.random.Generator,
-    ) -> tuple[NDArray[np.float32], float, float]:
-        """Synthesize fresh random CW waveform realization for augmentation."""
+    ) -> tuple[NDArray[np.float32], str, float, float]:
+        """Synthesize bounded two-party CW window with <AS>/<BK> turns."""
         draw_id = int(rng.integers(0, 10_000_000))
         p = self._sampler.sample_for_qso(draw_id)
         snr = p.snr_db
         if self._cfg.min_snr_db is not None and snr < self._cfg.min_snr_db:
             snr = float(rng.uniform(self._cfg.min_snr_db, 25.0))
+
+        speed_scale = min(1.0, p.wpm / max(rec_wpm, 1.0))
+        keep_n = max(1, int(math.ceil(len(window_spans) * speed_scale)))
+        src_spans = window_spans[-keep_n:]
+
+        lines = _group_spans_into_lines(src_spans)
+        if float(rng.random()) < OTF_PROSIGN_INJECT_PROB:
+            extra_idx = int(rng.integers(0, len(OTF_PROSIGN_TURNS)))
+            lines.append(OTF_PROSIGN_TURNS[extra_idx])
+
+        parties = (
+            PartyConfig(
+                wpm=p.wpm_a,
+                tone_hz=p.tone_hz_a,
+                dah_ratio=p.dah_ratio_a,
+                initial_fading_phase=p.initial_fading_phase,
+            ),
+            PartyConfig(
+                wpm=p.wpm_b,
+                tone_hz=p.tone_hz_b,
+                dah_ratio=p.dah_ratio_b,
+                initial_fading_phase=p.initial_fading_phase_b,
+            ),
+        )
+        if src_spans and src_spans[0].party_index == 1:
+            parties = (parties[1], parties[0])
+
+        rate = self._fe_cfg.sample_rate
         gen = MorseCodeGenerator(
-            wpm=p.wpm,
-            tone_hz=p.tone_hz,
-            dah_ratio=p.dah_ratio,
+            wpm=parties[0].wpm,
+            tone_hz=parties[0].tone_hz,
+            dah_ratio=parties[0].dah_ratio,
             speaker_enabled=False,
             snr_db=snr,
             fading_db=p.fading_db,
             fading_period=p.fading_period,
-            sample_rate=self._fe_cfg.sample_rate,
+            sample_rate=rate,
             seed=p.audio_seed,
-            initial_fading_phase=p.initial_fading_phase,
+            initial_fading_phase=parties[0].initial_fading_phase,
         )
-        core = gen.synthesize_text(transcript)
-        tail_n = int(round(TRAILING_TAIL_SECONDS * self._fe_cfg.sample_rate))
-        tail = _build_trailing_tail(tail_n, snr, core, rng)
-        return np.concatenate((core, tail)), p.wpm, snr
+        core, otf_spans = gen.synthesize_qso_with_spans(
+            "\n".join(lines),
+            parties=parties,
+            normalize_prosigns=False,
+        )
+        max_samples = int(round(self._cfg.max_window_s * rate))
+        first_k = _trim_leading_spans(otf_spans, max_samples)
+        sliced = slice_audio_for_spans(
+            samples=core,
+            spans=otf_spans,
+            start_idx=first_k,
+            end_idx=len(otf_spans) - 1,
+            sample_rate=rate,
+            snr_db=snr,
+            rng=rng,
+        )
+        transcript = " ".join(s.text for s in otf_spans[first_k:])
+        return sliced, transcript, p.wpm, snr
+
+
+def _trim_leading_spans(
+    spans: Sequence[AudioSpan],
+    max_samples: int,
+) -> int:
+    """Return earliest start index keeping span duration <= max_samples."""
+    if len(spans) <= 1:
+        return 0
+    end_sample = spans[-1].end_sample
+    first_k = 0
+    while (
+        first_k + 1 < len(spans)
+        and (end_sample - spans[first_k].start_sample) > max_samples
+    ):
+        first_k += 1
+    return first_k
+
+
+def _group_spans_into_lines(spans: Sequence[AudioSpan]) -> list[str]:
+    """Group contiguous AudioSpan items by line_index into turn lines."""
+    lines: list[str] = []
+    cur_words: list[str] = []
+    cur_line: int | None = None
+    for span in spans:
+        if cur_line is not None and span.line_index != cur_line:
+            if cur_words:
+                lines.append(" ".join(cur_words))
+            cur_words = []
+        cur_words.append(span.text)
+        cur_line = span.line_index
+    if cur_words:
+        lines.append(" ".join(cur_words))
+    return lines
 
 
 def collate_cw_batch(samples: Sequence[WindowSample]) -> CwBatch:

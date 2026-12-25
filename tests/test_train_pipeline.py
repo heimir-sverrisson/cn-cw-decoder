@@ -92,18 +92,25 @@ def test_window_dataset_slicing_on_the_fly_and_collation(
     assert int(batch.target_lengths.sum().item()) == int(batch.targets.numel())
     assert len(batch.transcripts) == 3
 
-    # Test on-the-fly waveform synthesis branch.
+    # Test two-party on-the-fly waveform synthesis and <AS>/<BK> injection.
     otf_ds = CwWindowDataset(
         manifest_path=manifest,
         split="train",
         dataset_config=WindowDatasetConfig(
             min_window_s=1.0,
             max_window_s=3.0,
+            windows_per_qso=3,
             on_the_fly_prob=1.0,
         ),
     )
-    otf_sample = otf_ds[0]
-    assert otf_sample.features.shape[1] == 16
+    otf_samples = [otf_ds[i] for i in range(len(otf_ds))]
+    assert all(s.features.shape[1] == 16 for s in otf_samples)
+    # Bounded window cap keeps STFT frame length safe for GPU VRAM batching.
+    assert all(s.features.shape[0] <= 750 for s in otf_samples)
+    assert any("<AS>" in s.transcript for s in otf_samples)
+    assert any("<BK>" in s.transcript for s in otf_samples)
+    as_id = otf_ds.tokenizer.symbol_to_id("<AS>")
+    assert any(as_id in s.targets.tolist() for s in otf_samples)
 
     with pytest.raises(IndexError):
         _ = ds[999]
@@ -170,8 +177,10 @@ def test_two_stage_smoke_training_convergence_and_streaming_eval(
     )
     assert report.overall.count == 1
     assert report.overall.cer < 0.25
+    assert sum(m.count for m in report.by_tone_diff.values()) == 1
     rendered = format_report(report)
     assert "CW Streaming Evaluation Report" in rendered
+    assert "By Tone Diff" in rendered
 
     json_out = tmp_path / "eval.json"
     rc = eval_main(

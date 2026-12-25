@@ -332,7 +332,7 @@ class CausalCwTcn(nn.Module):
 
     @property
     def vocab_size(self) -> int:
-        """Number of CTC output classes (56)."""
+        """Number of CTC output classes (60)."""
         return self._cfg.vocab_size
 
     @property
@@ -463,7 +463,7 @@ class CausalCwConvGru(nn.Module):
 
     @property
     def vocab_size(self) -> int:
-        """Number of CTC output classes (56)."""
+        """Number of CTC output classes (60)."""
         return self._cfg.vocab_size
 
     @property

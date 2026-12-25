@@ -13,7 +13,7 @@ from cw_model import (
     ConvGruConfig,
     TcnConfig,
 )
-from cw_tokenizer import CwTokenizer
+from cw_tokenizer import VOCAB_SIZE, CwTokenizer
 from morse_generator import MorseCodeGenerator
 
 
@@ -21,18 +21,18 @@ def test_tcn_and_conv_gru_parameter_budgets_and_receptive_field() -> None:
     """Verify parameter counts (<350k), output shapes, and receptive field."""
     tcn = CausalCwTcn()
     assert tcn.input_bins == 16
-    assert tcn.vocab_size == 56
+    assert tcn.vocab_size == VOCAB_SIZE == 60
     assert tcn.config.receptive_field_frames == 2043
     assert 100_000 < tcn.count_parameters() < 350_000
 
     gru = CausalCwConvGru()
     assert gru.input_bins == 16
-    assert gru.vocab_size == 56
+    assert gru.vocab_size == VOCAB_SIZE == 60
     assert 100_000 < gru.count_parameters() < 350_000
 
     empty_in = torch.zeros((2, 0, 16), dtype=torch.float32)
-    assert tcn(empty_in).shape == (2, 0, 56)
-    assert gru(empty_in).shape == (2, 0, 56)
+    assert tcn(empty_in).shape == (2, 0, 60)
+    assert gru(empty_in).shape == (2, 0, 60)
 
     with pytest.raises(ValueError, match="Expected 3D features"):
         tcn(torch.zeros((2, 10, 8), dtype=torch.float32))
@@ -127,7 +127,7 @@ def test_chunked_streaming_matches_full_forward() -> None:
 def test_end_to_end_ctc_loss_backward_with_real_cw_frontend() -> None:
     """Verify StreamingCwFrontend -> CausalCwTcn -> CTCLoss gradient flow."""
     torch.manual_seed(42)
-    text = "CQ DE W1ANT K"
+    text = "CQ DE W1ANT <KN>"
     audio = MorseCodeGenerator(
         wpm=25.0,
         tone_hz=700.0,

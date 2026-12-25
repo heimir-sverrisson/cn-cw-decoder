@@ -51,6 +51,7 @@ class EvaluationReport:
     by_snr: dict[str, BucketMetrics]
     by_ratio: dict[str, BucketMetrics]
     by_fading: dict[str, BucketMetrics]
+    by_tone_diff: dict[str, BucketMetrics]
 
     def to_dict(self) -> dict[str, object]:
         """Serialize report into a nested JSON-compatible dictionary."""
@@ -70,6 +71,9 @@ class EvaluationReport:
             "by_snr": {k: _pack(v) for k, v in self.by_snr.items()},
             "by_ratio": {k: _pack(v) for k, v in self.by_ratio.items()},
             "by_fading": {k: _pack(v) for k, v in self.by_fading.items()},
+            "by_tone_diff": {
+                k: _pack(v) for k, v in self.by_tone_diff.items()
+            },
         }
 
 
@@ -105,6 +109,16 @@ def _ratio_bucket(rec: ManifestRecord) -> str:
 def _fading_bucket(rec: ManifestRecord) -> str:
     """Classify QSO fading into steady (0 dB) or faded (5-10 dB)."""
     return "steady_0db" if rec.fading_db <= 0.0 else "faded_5_10db"
+
+
+def _tone_diff_bucket(rec: ManifestRecord) -> str:
+    """Classify QSO two-party tone separation into <35, 35-70, or 70-100 Hz."""
+    diff = abs(rec.tone_hz_b - rec.tone_hz_a)
+    if diff < 35.0:
+        return "<35_hz"
+    if diff < 70.0:
+        return "35_70_hz"
+    return "70_100_hz"
 
 
 def decode_audio_streaming(
@@ -204,6 +218,10 @@ def build_stratified_report(
             _ratio_bucket,
         ),
         by_fading=_group(("steady_0db", "faded_5_10db"), _fading_bucket),
+        by_tone_diff=_group(
+            ("<35_hz", "35_70_hz", "70_100_hz"),
+            _tone_diff_bucket,
+        ),
     )
 
 
@@ -258,6 +276,7 @@ def format_report(report: EvaluationReport) -> str:
         ("By SNR", report.by_snr),
         ("By Dah Ratio", report.by_ratio),
         ("By Fading", report.by_fading),
+        ("By Tone Diff", report.by_tone_diff),
     )
     for title, mapping in sections:
         lines.append(f"-- {title} --")

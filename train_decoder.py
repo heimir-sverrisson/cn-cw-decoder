@@ -571,8 +571,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--on-the-fly-prob",
         type=float,
-        default=0.0,
-        help="Probability of fresh on-the-fly CW synthesis (default: 0.0).",
+        default=0.15,
+        help="Probability of fresh 2-party CW synthesis (default: 0.15).",
     )
     parser.add_argument(
         "--workers",
