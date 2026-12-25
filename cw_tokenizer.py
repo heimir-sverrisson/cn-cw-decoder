@@ -1,4 +1,4 @@
-"""56-class CTC Morse character tokenizer, streaming decoder, and CER/WER."""
+"""60-class CTC Morse symbol/prosign tokenizer, decoder, and CER/WER."""
 
 from __future__ import annotations
 
@@ -9,7 +9,11 @@ from typing import Final
 import numpy as np
 from numpy.typing import NDArray
 
-from morse_generator import MORSE_CODE_TABLE
+from morse_generator import (
+    MORSE_CODE_TABLE,
+    PROSIGN_CODE_TABLE,
+    iter_cw_tokens,
+)
 
 BLANK_ID: Final[int] = 0
 SPACE_ID: Final[int] = 1
@@ -17,10 +21,15 @@ BLANK_SYMBOL: Final[str] = "<blank>"
 SPACE_SYMBOL: Final[str] = " "
 
 MORSE_SYMBOLS: Final[tuple[str, ...]] = tuple(MORSE_CODE_TABLE.keys())
+PROSIGN_SYMBOLS: Final[tuple[str, ...]] = tuple(PROSIGN_CODE_TABLE.keys())
+ALL_CW_SYMBOLS: Final[frozenset[str]] = frozenset(
+    (*MORSE_SYMBOLS, *PROSIGN_SYMBOLS)
+)
 VOCAB_TOKENS: Final[tuple[str, ...]] = (
     BLANK_SYMBOL,
     SPACE_SYMBOL,
     *MORSE_SYMBOLS,
+    *PROSIGN_SYMBOLS,
 )
 VOCAB_SIZE: Final[int] = len(VOCAB_TOKENS)
 
@@ -50,18 +59,19 @@ class ErrorStats:
 
 
 class CwTokenizer:
-    """Bijective character tokenizer for 56-class CW CTC sequence models."""
+    """Bijective symbol tokenizer for 60-class CW CTC sequence models."""
 
     def __init__(self) -> None:
         self._id_to_token: tuple[str, ...] = VOCAB_TOKENS
-        self._char_to_id: dict[str, int] = {
-            SPACE_SYMBOL: SPACE_ID,
-            **{ch: idx + 2 for idx, ch in enumerate(MORSE_SYMBOLS)},
+        self._symbol_to_id: dict[str, int] = {
+            tok: idx
+            for idx, tok in enumerate(VOCAB_TOKENS)
+            if idx != BLANK_ID
         }
 
     @property
     def vocab_size(self) -> int:
-        """Total number of CTC output classes including <blank> (56)."""
+        """Total number of CTC output classes including <blank> (60)."""
         return len(self._id_to_token)
 
     @property
@@ -76,27 +86,48 @@ class CwTokenizer:
 
     @staticmethod
     def normalize_text(text: str) -> str:
-        """Normalize text to single-space-separated encodable CW uppercase."""
+        """Normalize text to space-separated uppercase CW chars & prosigns."""
         cleaned_words: list[str] = []
         for raw_word in text.split():
             kept = "".join(
-                ch for ch in raw_word.upper() if ch in MORSE_CODE_TABLE
+                tok.upper()
+                for tok in iter_cw_tokens(raw_word)
+                if tok.upper() in ALL_CW_SYMBOLS
             )
             if kept:
                 cleaned_words.append(kept)
         return " ".join(cleaned_words)
 
-    def char_to_id(self, char: str) -> int:
-        """Return integer token ID (1..55) for an encodable CW character."""
-        if len(char) != 1:
-            raise ValueError(f"Expected single character, got {char!r}")
-        key = SPACE_SYMBOL if char == SPACE_SYMBOL else char.upper()
-        if key not in self._char_to_id:
-            raise ValueError(f"Unsupported CW character: {char!r}")
-        return self._char_to_id[key]
+    @staticmethod
+    def tokenize_symbols(text: str) -> list[str]:
+        """Normalize text and split into atomic CW symbols and spaces."""
+        norm = CwTokenizer.normalize_text(text)
+        if not norm:
+            return []
+        return [
+            SPACE_SYMBOL if tok == SPACE_SYMBOL else tok.upper()
+            for tok in iter_cw_tokens(norm)
+        ]
 
-    def id_to_char(self, token_id: int) -> str:
-        """Return character for non-blank token ID (1..55), or '' for blank."""
+    def symbol_to_id(self, symbol: str) -> int:
+        """Return integer token ID (1..59) for a CW char or <PROSIGN>."""
+        if symbol == SPACE_SYMBOL:
+            return SPACE_ID
+        upper = symbol.upper()
+        if len(upper) != 1 and upper not in PROSIGN_CODE_TABLE:
+            raise ValueError(
+                f"Expected single character or <PROSIGN>, got {symbol!r}"
+            )
+        if upper not in self._symbol_to_id:
+            raise ValueError(f"Unsupported CW symbol: {symbol!r}")
+        return self._symbol_to_id[upper]
+
+    def char_to_id(self, char: str) -> int:
+        """Return integer token ID (1..59) for an encodable CW symbol."""
+        return self.symbol_to_id(char)
+
+    def id_to_symbol(self, token_id: int) -> str:
+        """Return symbol for non-blank token ID (1..59), or '' for blank."""
         idx = int(token_id)
         if not (0 <= idx < len(self._id_to_token)):
             raise ValueError(
@@ -106,10 +137,13 @@ class CwTokenizer:
             return ""
         return self._id_to_token[idx]
 
+    def id_to_char(self, token_id: int) -> str:
+        """Return symbol string for non-blank token ID (1..59), or ''."""
+        return self.id_to_symbol(token_id)
+
     def encode(self, text: str) -> list[int]:
         """Normalize text and return list of non-blank CTC target IDs."""
-        norm = self.normalize_text(text)
-        return [self._char_to_id[ch] for ch in norm]
+        return [self._symbol_to_id[sym] for sym in self.tokenize_symbols(text)]
 
     def encode_array(self, text: str) -> NDArray[np.int32]:
         """Normalize text and return 1D int32 numpy array of target IDs."""
@@ -235,12 +269,12 @@ def edit_distance(ref: Sequence[str], hyp: Sequence[str]) -> int:
 
 
 def compute_cer(reference: str, hypothesis: str) -> float:
-    """Compute Character Error Rate on normalized CW transcripts."""
-    ref_norm = CwTokenizer.normalize_text(reference)
-    hyp_norm = CwTokenizer.normalize_text(hypothesis)
-    if not ref_norm:
-        return 0.0 if not hyp_norm else 1.0
-    return float(edit_distance(ref_norm, hyp_norm)) / float(len(ref_norm))
+    """Compute symbol-level Character Error Rate on normalized CW text."""
+    ref_syms = CwTokenizer.tokenize_symbols(reference)
+    hyp_syms = CwTokenizer.tokenize_symbols(hypothesis)
+    if not ref_syms:
+        return 0.0 if not hyp_syms else 1.0
+    return float(edit_distance(ref_syms, hyp_syms)) / float(len(ref_syms))
 
 
 def compute_wer(reference: str, hypothesis: str) -> float:
@@ -261,13 +295,13 @@ def accumulate_error_stats(
     w_edits = 0
     r_words = 0
     for ref_raw, hyp_raw in pairs:
-        ref_norm = CwTokenizer.normalize_text(ref_raw)
-        hyp_norm = CwTokenizer.normalize_text(hyp_raw)
-        c_edits += edit_distance(ref_norm, hyp_norm)
-        r_chars += len(ref_norm)
+        ref_syms = CwTokenizer.tokenize_symbols(ref_raw)
+        hyp_syms = CwTokenizer.tokenize_symbols(hyp_raw)
+        c_edits += edit_distance(ref_syms, hyp_syms)
+        r_chars += len(ref_syms)
 
-        ref_w = ref_norm.split()
-        hyp_w = hyp_norm.split()
+        ref_w = CwTokenizer.normalize_text(ref_raw).split()
+        hyp_w = CwTokenizer.normalize_text(hyp_raw).split()
         w_edits += edit_distance(ref_w, hyp_w)
         r_words += len(ref_w)
     return ErrorStats(
