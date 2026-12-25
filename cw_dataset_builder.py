@@ -11,11 +11,17 @@ import re
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Literal, TypedDict
+from typing import Final, Literal, NotRequired, TypedDict
 
 import numpy as np
 
-from morse_generator import AudioSpan, MorseCodeGenerator
+from morse_generator import (
+    AudioSpan,
+    MorseCodeGenerator,
+    PartyConfig,
+    normalize_qso_prosigns,
+    parse_qso_turns,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +31,11 @@ DEFAULT_DATASET_SAMPLE_RATE: Final[int] = 8000
 DEFAULT_BASE_SEED: Final[int] = 20261212
 DEFAULT_GZIP_LEVEL: Final[int] = 5
 QSO_FILENAME_RE: Final[re.Pattern[str]] = re.compile(r"^(\d+)_qso\.txt$")
+
+
+RawSpanTuple = (
+    tuple[int, int, int, str] | tuple[int, int, int, str, int]
+)
 
 
 class RawManifestDict(TypedDict):
@@ -41,12 +52,20 @@ class RawManifestDict(TypedDict):
     wpm: float
     tone_hz: float
     dah_ratio: float
+    wpm_a: NotRequired[float]
+    wpm_b: NotRequired[float]
+    tone_hz_a: NotRequired[float]
+    tone_hz_b: NotRequired[float]
+    dah_ratio_a: NotRequired[float]
+    dah_ratio_b: NotRequired[float]
     snr_db: float
     fading_db: float
     fading_period: float
     initial_fading_phase: float
+    initial_fading_phase_b: NotRequired[float]
+    turn_delays_s: NotRequired[list[float]]
     audio_seed: int
-    spans: list[tuple[int, int, int, str]]
+    spans: list[RawSpanTuple]
 
 
 @dataclass(frozen=True)
@@ -59,11 +78,18 @@ class SamplerConfig:
     wpm_std: float = 3.5
     wpm_gaussian_weight: float = 0.75
 
-    min_tone_hz: float = 650.0
+    min_tone_hz: float = 500.0
     max_tone_hz: float = 850.0
-    tone_beta_a: float = 2.5
-    tone_beta_b: float = 5.5
+    tone_beta_a: float = 3.0
+    tone_beta_b: float = 2.5
     tone_beta_weight: float = 0.80
+
+    min_party_tone_diff_hz: float = 5.0
+    max_party_tone_diff_hz: float = 100.0
+    min_party_wpm_diff: float = 0.5
+    max_party_wpm_diff: float = 5.0
+    min_turn_delay_s: float = 0.5
+    max_turn_delay_s: float = 1.0
 
     ratio_min: float = 2.35
     ratio_max: float = 3.65
@@ -85,7 +111,7 @@ class SamplerConfig:
 
 @dataclass(frozen=True)
 class SampleParams:
-    """Sampled physical signal parameters for one synthesized QSO."""
+    """Sampled two-party physical signal parameters for one CW QSO."""
 
     qso_id: int
     wpm: float
@@ -96,6 +122,13 @@ class SampleParams:
     fading_period: float
     initial_fading_phase: float
     audio_seed: int
+    wpm_a: float = 20.0
+    wpm_b: float = 20.0
+    tone_hz_a: float = 700.0
+    tone_hz_b: float = 700.0
+    dah_ratio_a: float = 3.0
+    dah_ratio_b: float = 3.0
+    initial_fading_phase_b: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -119,11 +152,25 @@ class ManifestRecord:
     initial_fading_phase: float
     audio_seed: int
     spans: tuple[AudioSpan, ...]
+    wpm_a: float = 20.0
+    wpm_b: float = 20.0
+    tone_hz_a: float = 700.0
+    tone_hz_b: float = 700.0
+    dah_ratio_a: float = 3.0
+    dah_ratio_b: float = 3.0
+    initial_fading_phase_b: float = 0.0
+    turn_delays_s: tuple[float, ...] = ()
 
     def to_dict(self) -> RawManifestDict:
         """Convert record into a JSON-serializable dictionary."""
-        packed_spans: list[tuple[int, int, int, str]] = [
-            (s.start_sample, s.end_sample, s.line_index, s.text)
+        packed_spans: list[RawSpanTuple] = [
+            (
+                s.start_sample,
+                s.end_sample,
+                s.line_index,
+                s.text,
+                s.party_index,
+            )
             for s in self.spans
         ]
         return {
@@ -138,10 +185,18 @@ class ManifestRecord:
             "wpm": self.wpm,
             "tone_hz": self.tone_hz,
             "dah_ratio": self.dah_ratio,
+            "wpm_a": self.wpm_a,
+            "wpm_b": self.wpm_b,
+            "tone_hz_a": self.tone_hz_a,
+            "tone_hz_b": self.tone_hz_b,
+            "dah_ratio_a": self.dah_ratio_a,
+            "dah_ratio_b": self.dah_ratio_b,
             "snr_db": self.snr_db,
             "fading_db": self.fading_db,
             "fading_period": self.fading_period,
             "initial_fading_phase": self.initial_fading_phase,
+            "initial_fading_phase_b": self.initial_fading_phase_b,
+            "turn_delays_s": list(self.turn_delays_s),
             "audio_seed": self.audio_seed,
             "spans": packed_spans,
         }
@@ -159,8 +214,33 @@ class ManifestRecord:
                 start_sample=int(item[0]),
                 end_sample=int(item[1]),
                 line_index=int(item[2]),
+                party_index=int(item[4]) if len(item) == 5 else 0,
             )
             for item in raw["spans"]
+        )
+        base_wpm = float(raw["wpm"])
+        base_tone = float(raw["tone_hz"])
+        base_ratio = float(raw["dah_ratio"])
+        base_phase = float(raw["initial_fading_phase"])
+        wpm_a = float(raw["wpm_a"]) if "wpm_a" in raw else base_wpm
+        wpm_b = float(raw["wpm_b"]) if "wpm_b" in raw else base_wpm
+        tone_a = float(raw["tone_hz_a"]) if "tone_hz_a" in raw else base_tone
+        tone_b = float(raw["tone_hz_b"]) if "tone_hz_b" in raw else base_tone
+        ratio_a = (
+            float(raw["dah_ratio_a"]) if "dah_ratio_a" in raw else base_ratio
+        )
+        ratio_b = (
+            float(raw["dah_ratio_b"]) if "dah_ratio_b" in raw else base_ratio
+        )
+        phase_b = (
+            float(raw["initial_fading_phase_b"])
+            if "initial_fading_phase_b" in raw
+            else base_phase
+        )
+        delays = (
+            tuple(float(d) for d in raw["turn_delays_s"])
+            if "turn_delays_s" in raw
+            else ()
         )
         return cls(
             qso_id=int(raw["qso_id"]),
@@ -171,15 +251,23 @@ class ManifestRecord:
             sample_rate=int(raw["sample_rate"]),
             num_samples=int(raw["num_samples"]),
             duration_s=float(raw["duration_s"]),
-            wpm=float(raw["wpm"]),
-            tone_hz=float(raw["tone_hz"]),
-            dah_ratio=float(raw["dah_ratio"]),
+            wpm=base_wpm,
+            tone_hz=base_tone,
+            dah_ratio=base_ratio,
             snr_db=float(raw["snr_db"]),
             fading_db=float(raw["fading_db"]),
             fading_period=float(raw["fading_period"]),
-            initial_fading_phase=float(raw["initial_fading_phase"]),
+            initial_fading_phase=base_phase,
             audio_seed=int(raw["audio_seed"]),
             spans=spans,
+            wpm_a=wpm_a,
+            wpm_b=wpm_b,
+            tone_hz_a=tone_a,
+            tone_hz_b=tone_b,
+            dah_ratio_a=ratio_a,
+            dah_ratio_b=ratio_b,
+            initial_fading_phase_b=phase_b,
+            turn_delays_s=delays,
         )
 
 
@@ -196,6 +284,8 @@ class _SynthesisJob:
     params: SampleParams
     sample_rate: int
     gzip_level: int
+    base_seed: int
+    sampler_config: SamplerConfig
 
 
 def assign_split(qso_id: int) -> SplitName:
@@ -232,7 +322,7 @@ class ParameterSampler:
         return self._cfg
 
     def sample_for_qso(self, qso_id: int) -> SampleParams:
-        """Draw deterministic signal parameters and audio seed for qso_id."""
+        """Draw deterministic two-party signal parameters for qso_id."""
         if qso_id < 0:
             raise ValueError(f"qso_id must be >= 0, got {qso_id}")
         seq = np.random.SeedSequence([self._base_seed, qso_id])
@@ -240,23 +330,101 @@ class ParameterSampler:
         rng = np.random.default_rng(param_seq)
         audio_seed = int(audio_seq.generate_state(1, dtype=np.uint32)[0])
 
-        wpm = self._sample_wpm(rng)
-        tone_hz = self._sample_tone_hz(rng)
-        dah_ratio = self._sample_dah_ratio(rng)
-        snr_db = self._sample_snr_db(rng)
-        fading_db, fading_period, phase = self._sample_fading(rng)
+        cfg = self._cfg
+        wpm_a = round(self._sample_wpm(rng), 3)
+        wpm_b = round(
+            self._sample_partner_value(
+                rng=rng,
+                val_a=wpm_a,
+                lo_bound=cfg.min_wpm,
+                hi_bound=cfg.max_wpm,
+                min_diff=cfg.min_party_wpm_diff,
+                max_diff=cfg.max_party_wpm_diff,
+            ),
+            3,
+        )
+        tone_a = round(self._sample_tone_hz(rng), 2)
+        tone_b = round(
+            self._sample_partner_value(
+                rng=rng,
+                val_a=tone_a,
+                lo_bound=cfg.min_tone_hz,
+                hi_bound=cfg.max_tone_hz,
+                min_diff=cfg.min_party_tone_diff_hz,
+                max_diff=cfg.max_party_tone_diff_hz,
+            ),
+            2,
+        )
+        ratio_a = round(self._sample_dah_ratio(rng), 3)
+        ratio_b = round(self._sample_dah_ratio(rng), 3)
+        snr_db = round(self._sample_snr_db(rng), 2)
+        fading_db, fading_period, phase_a, phase_b = self._sample_fading(rng)
+        mean_wpm = round(0.5 * (wpm_a + wpm_b), 3)
 
         return SampleParams(
             qso_id=qso_id,
-            wpm=round(wpm, 3),
-            tone_hz=round(tone_hz, 2),
-            dah_ratio=round(dah_ratio, 3),
-            snr_db=round(snr_db, 2),
+            wpm=mean_wpm,
+            tone_hz=tone_a,
+            dah_ratio=ratio_a,
+            snr_db=snr_db,
             fading_db=round(fading_db, 3),
             fading_period=round(fading_period, 3),
-            initial_fading_phase=round(phase, 5),
+            initial_fading_phase=round(phase_a, 5),
             audio_seed=audio_seed,
+            wpm_a=wpm_a,
+            wpm_b=wpm_b,
+            tone_hz_a=tone_a,
+            tone_hz_b=tone_b,
+            dah_ratio_a=ratio_a,
+            dah_ratio_b=ratio_b,
+            initial_fading_phase_b=round(phase_b, 5),
         )
+
+    def sample_turn_delays(
+        self,
+        qso_id: int,
+        num_switches: int,
+    ) -> tuple[float, ...]:
+        """Draw deterministic inter-party turn delays in [0.5, 1.0] s."""
+        if qso_id < 0:
+            raise ValueError(f"qso_id must be >= 0, got {qso_id}")
+        if num_switches <= 0:
+            return ()
+        seq = np.random.SeedSequence([self._base_seed, qso_id, 1])
+        rng = np.random.default_rng(seq)
+        cfg = self._cfg
+        raw = rng.uniform(
+            cfg.min_turn_delay_s,
+            cfg.max_turn_delay_s,
+            size=num_switches,
+        )
+        return tuple(round(float(d), 4) for d in raw)
+
+    @staticmethod
+    def _sample_partner_value(
+        rng: np.random.Generator,
+        val_a: float,
+        lo_bound: float,
+        hi_bound: float,
+        min_diff: float,
+        max_diff: float,
+    ) -> float:
+        """Draw Party B parameter within [min_diff, max_diff] of Party A."""
+        lo = max(lo_bound, val_a - max_diff)
+        hi = min(hi_bound, val_a + max_diff)
+        if hi <= lo:
+            return lo
+        eff_min = min(min_diff, 0.25 * (hi - lo))
+        left_hi = max(lo, val_a - eff_min)
+        right_lo = min(hi, val_a + eff_min)
+        left_w = max(0.0, left_hi - lo)
+        right_w = max(0.0, hi - right_lo)
+        total_w = left_w + right_w
+        if total_w <= 0.0:
+            return float(rng.uniform(lo, hi))
+        if float(rng.random()) * total_w < left_w:
+            return float(rng.uniform(lo, left_hi))
+        return float(rng.uniform(right_lo, hi))
 
     def _sample_wpm(self, rng: np.random.Generator) -> float:
         """Sample WPM mostly near 20 WPM with full [5, 35] WPM support."""
@@ -269,7 +437,7 @@ class ParameterSampler:
         return float(rng.uniform(cfg.min_wpm, cfg.max_wpm))
 
     def _sample_tone_hz(self, rng: np.random.Generator) -> float:
-        """Sample tone frequency in [650, 850] Hz with mode at 700 Hz."""
+        """Sample tone frequency in [500, 850] Hz with mode at 700 Hz."""
         cfg = self._cfg
         if float(rng.random()) < cfg.tone_beta_weight:
             unit = float(rng.beta(cfg.tone_beta_a, cfg.tone_beta_b))
@@ -301,17 +469,18 @@ class ParameterSampler:
     def _sample_fading(
         self,
         rng: np.random.Generator,
-    ) -> tuple[float, float, float]:
-        """Sample 85/15 QSB fading depth (5-10 dB), period (10-20 s), phase."""
+    ) -> tuple[float, float, float, float]:
+        """Sample 85/15 QSB depth (5-10 dB), period (10-20 s), & 2 phases."""
         cfg = self._cfg
         if float(rng.random()) >= cfg.fading_prob:
-            return 0.0, 0.0, 0.0
+            return 0.0, 0.0, 0.0, 0.0
         depth = float(rng.uniform(cfg.fading_min_db, cfg.fading_max_db))
         period = float(
             rng.uniform(cfg.fading_min_period_s, cfg.fading_max_period_s)
         )
-        phase = float(rng.uniform(0.0, 2.0 * math.pi))
-        return depth, period, phase
+        phase_a = float(rng.uniform(0.0, 2.0 * math.pi))
+        phase_b = float(rng.uniform(0.0, 2.0 * math.pi))
+        return depth, period, phase_a, phase_b
 
 
 def discover_qso_files(
@@ -370,19 +539,46 @@ def load_manifest(
 
 
 def _execute_synthesis_job(job: _SynthesisJob) -> ManifestRecord:
-    """Synthesize one QSO into an atomic .wav.gz file and return metadata."""
+    """Synthesize one two-party QSO into an atomic .wav.gz file."""
     final_audio = job.output_dir / job.rel_audio_path
     final_audio.parent.mkdir(parents=True, exist_ok=True)
     tmp_audio = final_audio.with_name(
         f".tmp.{os.getpid()}.{final_audio.name}"
     )
 
-    text = job.text_file.read_text(encoding="utf-8")
+    raw_text = job.text_file.read_text(encoding="utf-8")
+    prepared = normalize_qso_prosigns(raw_text)
+    turns = parse_qso_turns(prepared)
+    num_switches = sum(
+        1
+        for idx in range(1, len(turns))
+        if turns[idx].party_index != turns[idx - 1].party_index
+    )
+    sampler = ParameterSampler(
+        base_seed=job.base_seed,
+        config=job.sampler_config,
+    )
+    turn_delays = sampler.sample_turn_delays(job.qso_id, num_switches)
+
     p = job.params
+    parties = (
+        PartyConfig(
+            wpm=p.wpm_a,
+            tone_hz=p.tone_hz_a,
+            dah_ratio=p.dah_ratio_a,
+            initial_fading_phase=p.initial_fading_phase,
+        ),
+        PartyConfig(
+            wpm=p.wpm_b,
+            tone_hz=p.tone_hz_b,
+            dah_ratio=p.dah_ratio_b,
+            initial_fading_phase=p.initial_fading_phase_b,
+        ),
+    )
     gen = MorseCodeGenerator(
-        wpm=p.wpm,
-        tone_hz=p.tone_hz,
-        dah_ratio=p.dah_ratio,
+        wpm=p.wpm_a,
+        tone_hz=p.tone_hz_a,
+        dah_ratio=p.dah_ratio_a,
         speaker_enabled=False,
         snr_db=p.snr_db,
         fading_db=p.fading_db,
@@ -393,7 +589,13 @@ def _execute_synthesis_job(job: _SynthesisJob) -> ManifestRecord:
         gzip_compresslevel=job.gzip_level,
     )
     try:
-        spans = gen.transmit_text_with_spans(text, output_file=tmp_audio)
+        spans = gen.transmit_qso_with_spans(
+            prepared,
+            parties=parties,
+            output_file=tmp_audio,
+            turn_delays_s=turn_delays,
+            normalize_prosigns=False,
+        )
         tmp_audio.replace(final_audio)
     except BaseException:
         tmp_audio.unlink(missing_ok=True)
@@ -421,6 +623,14 @@ def _execute_synthesis_job(job: _SynthesisJob) -> ManifestRecord:
         initial_fading_phase=p.initial_fading_phase,
         audio_seed=p.audio_seed,
         spans=tuple(spans),
+        wpm_a=p.wpm_a,
+        wpm_b=p.wpm_b,
+        tone_hz_a=p.tone_hz_a,
+        tone_hz_b=p.tone_hz_b,
+        dah_ratio_a=p.dah_ratio_a,
+        dah_ratio_b=p.dah_ratio_b,
+        initial_fading_phase_b=p.initial_fading_phase_b,
+        turn_delays_s=turn_delays,
     )
 
 
@@ -538,6 +748,8 @@ def build_dataset(
                 params=sampler.sample_for_qso(qso_id),
                 sample_rate=sample_rate,
                 gzip_level=gzip_level,
+                base_seed=sampler.base_seed,
+                sampler_config=sampler.config,
             )
         )
 

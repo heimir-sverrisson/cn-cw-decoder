@@ -11,7 +11,9 @@ import pytest
 from cw_dataset_builder import (
     DEFAULT_BASE_SEED,
     DEFAULT_DATASET_SAMPLE_RATE,
+    ManifestRecord,
     ParameterSampler,
+    RawManifestDict,
     assign_split,
     build_dataset,
     discover_qso_files,
@@ -30,46 +32,66 @@ def test_parameter_sampler_determinism_and_distributions() -> None:
 
     with pytest.raises(ValueError, match="qso_id"):
         sampler.sample_for_qso(-1)
+    with pytest.raises(ValueError, match="qso_id"):
+        sampler.sample_turn_delays(-1, 2)
+    assert sampler.sample_turn_delays(0, 0) == ()
 
     draws = [sampler.sample_for_qso(i) for i in range(10000)]
-    wpms = np.array([d.wpm for d in draws], dtype=np.float64)
-    tones = np.array([d.tone_hz for d in draws], dtype=np.float64)
-    ratios = np.array([d.dah_ratio for d in draws], dtype=np.float64)
+    wpms_a = np.array([d.wpm_a for d in draws], dtype=np.float64)
+    wpms_b = np.array([d.wpm_b for d in draws], dtype=np.float64)
+    wpm_diffs = np.abs(wpms_b - wpms_a)
+    tones_a = np.array([d.tone_hz_a for d in draws], dtype=np.float64)
+    tones_b = np.array([d.tone_hz_b for d in draws], dtype=np.float64)
+    tone_diffs = np.abs(tones_b - tones_a)
+    ratios_a = np.array([d.dah_ratio_a for d in draws], dtype=np.float64)
+    ratios_b = np.array([d.dah_ratio_b for d in draws], dtype=np.float64)
     snrs = np.array([d.snr_db for d in draws], dtype=np.float64)
     fades = np.array([d.fading_db for d in draws], dtype=np.float64)
     periods = np.array([d.fading_period for d in draws], dtype=np.float64)
     phases = np.array(
         [d.initial_fading_phase for d in draws], dtype=np.float64
     )
+    phases_b = np.array(
+        [d.initial_fading_phase_b for d in draws], dtype=np.float64
+    )
 
-    # 1. WPM: [5, 35], centered at 20, with meaningful slow & fast tails.
-    assert float(np.min(wpms)) >= 5.0
-    assert float(np.max(wpms)) <= 35.0
-    assert 19.5 <= float(np.median(wpms)) <= 20.5
-    assert int(np.sum((wpms >= 16.0) & (wpms <= 24.0))) >= 5500
-    assert int(np.sum(wpms <= 10.0)) >= 300
-    assert int(np.sum(wpms >= 30.0)) >= 300
+    # 1. WPM: [5, 35], centered at 20, Party A/B diff in [0.5, 5.0] WPM.
+    assert float(np.min(wpms_a)) >= 5.0
+    assert float(np.max(wpms_a)) <= 35.0
+    assert float(np.min(wpms_b)) >= 5.0
+    assert float(np.max(wpms_b)) <= 35.0
+    assert float(np.min(wpm_diffs)) >= 0.5
+    assert float(np.max(wpm_diffs)) <= 5.0
+    assert 19.5 <= float(np.median(wpms_a)) <= 20.5
+    assert int(np.sum((wpms_a >= 16.0) & (wpms_a <= 24.0))) >= 5500
+    assert int(np.sum(wpms_a <= 10.0)) >= 300
+    assert int(np.sum(wpms_a >= 30.0)) >= 300
 
-    # 2. Tone: [650, 850] Hz, mode near 700 Hz.
-    assert float(np.min(tones)) >= 650.0
-    assert float(np.max(tones)) <= 850.0
-    assert float(np.min(tones)) < 656.0
-    assert float(np.max(tones)) > 840.0
-    hist, edges = np.histogram(tones, bins=10, range=(650.0, 850.0))
+    # 2. Tone: [500, 850] Hz, mode near 700 Hz, Party A/B diff in [5, 100] Hz.
+    assert float(np.min(tones_a)) >= 500.0
+    assert float(np.max(tones_a)) <= 850.0
+    assert float(np.min(tones_b)) >= 500.0
+    assert float(np.max(tones_b)) <= 850.0
+    assert float(np.min(tone_diffs)) >= 5.0
+    assert float(np.max(tone_diffs)) <= 100.0
+    assert float(np.min(tones_a)) < 508.0
+    assert float(np.max(tones_a)) > 842.0
+    hist, edges = np.histogram(tones_a, bins=10, range=(500.0, 850.0))
     mode_center = 0.5 * float(
         edges[int(np.argmax(hist))] + edges[int(np.argmax(hist)) + 1]
     )
-    assert 685.0 <= mode_center <= 725.0
+    assert 670.0 <= mode_center <= 730.0
 
-    # 3. Dah ratio: mostly ~3.0, occasional ~2.5 and ~3.5.
-    assert float(np.min(ratios)) >= 2.35
-    assert float(np.max(ratios)) <= 3.65
-    frac_3 = float(np.mean((ratios >= 2.85) & (ratios <= 3.15)))
-    frac_low = float(np.mean(ratios < 2.70))
-    frac_high = float(np.mean(ratios > 3.30))
-    assert 0.77 <= frac_3 <= 0.83
-    assert 0.08 <= frac_low <= 0.12
-    assert 0.08 <= frac_high <= 0.12
+    # 3. Dah ratio: mostly ~3.0, occasional ~2.5 and ~3.5 for both parties.
+    for ratios in (ratios_a, ratios_b):
+        assert float(np.min(ratios)) >= 2.35
+        assert float(np.max(ratios)) <= 3.65
+        frac_3 = float(np.mean((ratios >= 2.85) & (ratios <= 3.15)))
+        frac_low = float(np.mean(ratios < 2.70))
+        frac_high = float(np.mean(ratios > 3.30))
+        assert 0.77 <= frac_3 <= 0.83
+        assert 0.08 <= frac_low <= 0.12
+        assert 0.08 <= frac_high <= 0.12
 
     # 4. SNR: [-10, 25] dB, ~70% above 15 dB.
     assert float(np.min(snrs)) >= -10.0
@@ -85,11 +107,24 @@ def test_parameter_sampler_determinism_and_distributions() -> None:
     assert 0.13 <= float(np.mean(unfaded_mask)) <= 0.17
     assert np.all(periods[unfaded_mask] == 0.0)
     assert np.all(phases[unfaded_mask] == 0.0)
+    assert np.all(phases_b[unfaded_mask] == 0.0)
     assert float(np.min(fades[faded_mask])) >= 5.0
     assert float(np.max(fades[faded_mask])) <= 10.0
     assert float(np.min(periods[faded_mask])) >= 10.0
+    assert float(np.max(periods[faded_mask])) >= 19.9
     assert float(np.max(periods[faded_mask])) <= 20.0
     assert float(np.max(phases[faded_mask])) > 6.0
+    assert float(np.max(phases_b[faded_mask])) > 6.0
+
+    # 6. Turn delays: deterministic in [0.5, 1.0] s.
+    delays = np.array(
+        [d for i in range(500) for d in sampler.sample_turn_delays(i, 5)],
+        dtype=np.float64,
+    )
+    assert float(np.min(delays)) >= 0.5
+    assert float(np.max(delays)) <= 1.0
+    assert float(np.min(delays)) < 0.51
+    assert float(np.max(delays)) > 0.99
 
 
 def test_assign_split_and_discover_qso_files(tmp_path: Path) -> None:
@@ -122,7 +157,9 @@ def test_build_dataset_parallel_manifest_and_skip_existing(
     sdir.mkdir()
     for idx in range(10):
         (sdir / f"{idx:04d}_qso.txt").write_text(
-            f"CQ DE W1A{idx}\nW1A{idx} DE K7B{idx} = RST 579 K\n",
+            f"CQ DE W1A{idx} K\n"
+            f"W1A{idx} DE K7B{idx} = QTH SASKATOON, SK = BK KN\n"
+            f"K7B{idx} DE W1A{idx} = TU 73 SK\n",
             encoding="utf-8",
         )
 
@@ -136,7 +173,8 @@ def test_build_dataset_parallel_manifest_and_skip_existing(
     assert len(records_par) == 10
 
     manifest_file = out_par / "manifest.jsonl"
-    assert len(load_manifest(manifest_file, split="train")) == 8
+    loaded_train = load_manifest(manifest_file, split="train")
+    assert len(loaded_train) == 8
     assert len(load_manifest(manifest_file, split="val")) == 1
     assert len(load_manifest(manifest_file, split="test")) == 1
 
@@ -148,11 +186,51 @@ def test_build_dataset_parallel_manifest_and_skip_existing(
         assert rate == 8000
         assert samples.size == rec.num_samples
         assert rec.spans[-1].end_sample == rec.num_samples
+        assert "<BK>" in rec.transcript
+        assert "<KN>" in rec.transcript
+        assert "<SK>" in rec.transcript
+        assert "SASKATOON, SK" in rec.transcript
+        assert len(rec.turn_delays_s) == 2
+        assert all(0.5 <= d <= 1.0 for d in rec.turn_delays_s)
+        assert 5.0 <= abs(rec.tone_hz_b - rec.tone_hz_a) <= 100.0
+        assert 0.5 <= abs(rec.wpm_b - rec.wpm_a) <= 5.0
+        # Verify inter-party sample gaps equal turn_delays_s * 8000.
+        switch_gaps: list[int] = [
+            rec.spans[i].start_sample - rec.spans[i - 1].end_sample
+            for i in range(1, len(rec.spans))
+            if rec.spans[i].party_index != rec.spans[i - 1].party_index
+        ]
+        expected_gaps = [int(round(d * 8000)) for d in rec.turn_delays_s]
+        assert switch_gaps == expected_gaps
         assert math.isclose(
             rec.duration_s,
             rec.num_samples / 8000.0,
             abs_tol=1e-3,
         )
+
+    # Verify legacy 4-tuple manifest deserialization remains supported.
+    legacy_raw: RawManifestDict = {
+        "qso_id": 0,
+        "split": "train",
+        "text_path": "samples/0000_qso.txt",
+        "audio_path": "train/0000_qso.wav.gz",
+        "transcript": "CQ",
+        "sample_rate": 8000,
+        "num_samples": 1600,
+        "duration_s": 0.2,
+        "wpm": 20.0,
+        "tone_hz": 700.0,
+        "dah_ratio": 3.0,
+        "snr_db": 15.0,
+        "fading_db": 0.0,
+        "fading_period": 0.0,
+        "initial_fading_phase": 0.0,
+        "audio_seed": 1,
+        "spans": [(0, 1600, 0, "CQ")],
+    }
+    legacy_rec = ManifestRecord.from_dict(legacy_raw)
+    assert legacy_rec.wpm_a == 20.0
+    assert legacy_rec.spans[0].party_index == 0
 
     # Sequential build produces identical audio to parallel build.
     out_seq = tmp_path / "ds_seq"
