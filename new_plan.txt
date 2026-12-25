@@ -1,0 +1,11 @@
+Create a plan to do the following in this project:
+Take the existing text samples, in @samples/ and create new audio files.
+The new audio files should distinguish between the two parties in the QSO.
+They should have slightly different tone frequencies, up to 100 Hz apart and also up to 5 wpm speed difference. When switching between parties there should be a delay between 0.5 and 1.0 second between their transmissions.
+Also increase the audio frequency range to 500Hz - 850Hz to be more realistic.
+Finally add the following prosigns as single symbols instead of a pair of regular letters:
+  BK - Back to you
+  SK - End of contact signing off
+  AS - Wait standby
+  KN - Go ahead
+Create a plan to implement the changes above and write it to change_plan.md showing what existing code needs to change and what needs to be run for each step, using the existing structure of the project.

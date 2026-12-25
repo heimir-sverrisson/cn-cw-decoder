@@ -9,6 +9,7 @@ import io
 import logging
 import math
 import os
+import re
 import select
 import shutil
 import sys
@@ -18,7 +19,7 @@ import threading
 import time
 import tty
 import wave
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,6 +41,9 @@ DEFAULT_GZIP_COMPRESSLEVEL: Final[int] = 6
 GZIP_SPOOL_MAX_BYTES: Final[int] = 32 * 1024 * 1024
 BASE_CARRIER_AMPLITUDE: Final[float] = 0.5
 KEY_RAMP_SECONDS: Final[float] = 0.005
+MIN_TURN_DELAY_S: Final[float] = 0.5
+MAX_TURN_DELAY_S: Final[float] = 1.0
+DE_CALL_RE: Final[re.Pattern[str]] = re.compile(r"\bDE\s+([A-Z0-9/]+)")
 
 GapKind = Literal["none", "char", "word"]
 
@@ -103,6 +107,94 @@ MORSE_CODE_TABLE: Final[dict[str, str]] = {
     "@": ".--.-.",
 }
 
+PROSIGN_CODE_TABLE: Final[dict[str, str]] = {
+    "<BK>": "-...-.-",
+    "<SK>": "...-.-",
+    "<AS>": ".-...",
+    "<KN>": "-.--.",
+}
+PROSIGN_WORDS: Final[frozenset[str]] = frozenset({"BK", "SK", "AS", "KN"})
+
+
+def _is_province_sk(words: Sequence[str], idx: int, upper: str) -> bool:
+    """Return True when SK follows a comma-suffixed QTH city name."""
+    return upper == "SK" and idx > 0 and words[idx - 1].endswith(",")
+
+
+def _normalize_line_prosigns(line: str) -> str:
+    """Convert standalone BK, SK, AS, and KN words to <PROSIGN> tags."""
+    words = line.split()
+    if not words:
+        return ""
+    converted: list[str] = []
+    for idx, word in enumerate(words):
+        upper = word.upper()
+        if upper in PROSIGN_CODE_TABLE:
+            converted.append(upper)
+        elif upper in PROSIGN_WORDS and not _is_province_sk(
+            words, idx, upper
+        ):
+            converted.append(f"<{upper}>")
+        else:
+            converted.append(word)
+    return " ".join(converted)
+
+
+def normalize_qso_prosigns(text: str) -> str:
+    """Normalize standalone QSO prosign words while preserving lines."""
+    if not text:
+        return ""
+    trailing_nl = text.endswith("\n")
+    lines = [_normalize_line_prosigns(ln) for ln in text.splitlines()]
+    joined = "\n".join(lines)
+    return f"{joined}\n" if trailing_nl else joined
+
+
+def _matches_prosign_prefix(prefix: str) -> bool:
+    """Return True if prefix is a valid leading substring of a prosign."""
+    return any(tag.startswith(prefix) for tag in PROSIGN_CODE_TABLE)
+
+
+class _SymbolStreamScanner:
+    """Incremental scanner grouping <BK>, <SK>, <AS>, <KN> tags."""
+
+    def __init__(self) -> None:
+        self._buf: str = ""
+
+    def reset(self) -> None:
+        """Discard any buffered partial tag characters."""
+        self._buf = ""
+
+    def feed(self, chunk: str, final: bool = False) -> list[str]:
+        """Consume chunk and emit single characters or <PROSIGN> tags."""
+        if chunk:
+            self._buf += chunk
+        tokens: list[str] = []
+        while self._buf:
+            if self._buf[0] != "<":
+                tokens.append(self._buf[0])
+                self._buf = self._buf[1:]
+                continue
+            prefix = self._buf[:4].upper()
+            if len(prefix) == 4 and prefix in PROSIGN_CODE_TABLE:
+                tokens.append(prefix)
+                self._buf = self._buf[4:]
+            elif (
+                not final
+                and len(prefix) < 4
+                and _matches_prosign_prefix(prefix)
+            ):
+                break
+            else:
+                tokens.append(self._buf[0])
+                self._buf = self._buf[1:]
+        return tokens
+
+
+def iter_cw_tokens(text: str) -> list[str]:
+    """Split text into individual characters and atomic <PROSIGN> tags."""
+    return _SymbolStreamScanner().feed(text, final=True)
+
 
 class AudioOutputSink(Protocol):
     """Protocol for real-time mono audio output sinks."""
@@ -148,6 +240,84 @@ class AudioSpan:
     start_sample: int
     end_sample: int
     line_index: int
+    party_index: int = 0
+
+
+@dataclass(frozen=True)
+class PartyConfig:
+    """Per-operator CW signal parameters for one station in a QSO."""
+
+    wpm: float = DEFAULT_WPM
+    tone_hz: float = DEFAULT_TONE_HZ
+    dah_ratio: float = DEFAULT_DAH_RATIO
+    initial_fading_phase: float | None = 0.0
+
+    def __post_init__(self) -> None:
+        """Validate finite and in-range operator speed, tone, and ratio."""
+        wpm_val = _validate_finite("wpm", self.wpm)
+        if not (MIN_WPM <= wpm_val <= MAX_WPM):
+            raise ValueError(
+                f"wpm must be between {MIN_WPM} and {MAX_WPM}, got {wpm_val}"
+            )
+        tone_val = _validate_finite("tone_hz", self.tone_hz)
+        if tone_val <= 0.0:
+            raise ValueError(f"tone_hz must be positive, got {tone_val}")
+        ratio_val = _validate_finite("dah_ratio", self.dah_ratio)
+        if ratio_val <= 0.0:
+            raise ValueError(f"dah_ratio must be positive, got {ratio_val}")
+        if self.initial_fading_phase is not None:
+            _validate_finite(
+                "initial_fading_phase", self.initial_fading_phase
+            )
+
+
+@dataclass(frozen=True)
+class QsoTurn:
+    """Single transmission line attributed to Party 0 or Party 1."""
+
+    line_index: int
+    party_index: int
+    text: str
+
+
+def _resolve_turn_party(
+    line: str,
+    callsigns: list[str],
+    prev_party: int | None,
+) -> int:
+    """Identify transmitting party (0 or 1) via DE <CALL> or alternation."""
+    matches = DE_CALL_RE.findall(line.upper())
+    if matches:
+        sender = matches[-1]
+        if sender in callsigns:
+            return callsigns.index(sender)
+        if len(callsigns) < 2:
+            callsigns.append(sender)
+            return len(callsigns) - 1
+    if prev_party is None:
+        return 0
+    return 1 - prev_party
+
+
+def parse_qso_turns(text: str) -> list[QsoTurn]:
+    """Parse multi-line QSO transcript into party-attributed turns."""
+    turns: list[QsoTurn] = []
+    callsigns: list[str] = []
+    prev_party: int | None = None
+    for line_idx, raw_line in enumerate(text.splitlines()):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        party = _resolve_turn_party(stripped, callsigns, prev_party)
+        turns.append(
+            QsoTurn(
+                line_index=line_idx,
+                party_index=party,
+                text=stripped,
+            )
+        )
+        prev_party = party
+    return turns
 
 
 class _WavWriterProtocol(Protocol):
@@ -207,15 +377,34 @@ class _GzipWavWriter:
 
 
 class _SpanAccumulator:
-    """Track word-level sample offsets while streaming character segments."""
+    """Track word-level sample offsets while streaming symbol segments."""
 
     def __init__(self) -> None:
         self.spans: list[AudioSpan] = []
         self._total_samples: int = 0
         self._line_index: int = 0
+        self._party_index: int = 0
         self._word_chars: list[str] = []
         self._word_start: int = 0
         self._word_end: int = 0
+
+    def set_turn(self, line_index: int, party_index: int) -> None:
+        """Flush active word and set line/party metadata for a QSO turn."""
+        self.flush_word()
+        self._line_index = line_index
+        self._party_index = party_index
+
+    def on_turn_pause(
+        self,
+        pause_samples: int,
+        line_index: int,
+        party_index: int,
+    ) -> None:
+        """Advance sample counter across an inter-party switching delay."""
+        self.flush_word()
+        self._total_samples += pause_samples
+        self._line_index = line_index
+        self._party_index = party_index
 
     def on_whitespace(self, char: str) -> None:
         """Flush any active word span and advance line index on newline."""
@@ -223,9 +412,9 @@ class _SpanAccumulator:
         if char == "\n":
             self._line_index += 1
 
-    def on_encoded_char(
+    def on_encoded_symbol(
         self,
-        upper_char: str,
+        upper_symbol: str,
         segments: list[NDArray[np.float32]],
         had_leading_gap: bool,
     ) -> None:
@@ -234,22 +423,22 @@ class _SpanAccumulator:
             return
         if had_leading_gap:
             gap_len = int(segments[0].size)
-            char_len = sum(int(seg.size) for seg in segments[1:])
+            sym_len = sum(int(seg.size) for seg in segments[1:])
         else:
             gap_len = 0
-            char_len = sum(int(seg.size) for seg in segments)
+            sym_len = sum(int(seg.size) for seg in segments)
 
-        char_start = self._total_samples + gap_len
-        char_end = char_start + char_len
-        self._total_samples = char_end
+        sym_start = self._total_samples + gap_len
+        sym_end = sym_start + sym_len
+        self._total_samples = sym_end
 
         if not self._word_chars:
-            self._word_start = char_start
-        self._word_chars.append(upper_char)
-        self._word_end = char_end
+            self._word_start = sym_start
+        self._word_chars.append(upper_symbol)
+        self._word_end = sym_end
 
     def flush_word(self) -> None:
-        """Emit an AudioSpan if characters were collected for a word."""
+        """Emit an AudioSpan if symbols were collected for a word."""
         if self._word_chars:
             self.spans.append(
                 AudioSpan(
@@ -257,6 +446,7 @@ class _SpanAccumulator:
                     start_sample=self._word_start,
                     end_sample=self._word_end,
                     line_index=self._line_index,
+                    party_index=self._party_index,
                 )
             )
             self._word_chars = []
@@ -334,6 +524,7 @@ class MorseCodeGenerator:
         self._fading_phase: float = 0.0
         self.initial_fading_phase = initial_fading_phase
         self._pending_gap: GapKind = "none"
+        self._scanner: _SymbolStreamScanner = _SymbolStreamScanner()
         self._stop_event: threading.Event = threading.Event()
 
         self._context_depth: int = 0
@@ -501,17 +692,22 @@ class MorseCodeGenerator:
         self._stop_event.set()
 
     def reset_state(self) -> None:
-        """Reset oscillator phases, spacing state, and stop flag."""
+        """Reset oscillator phases, spacing state, scanner, and stop flag."""
         self._tone_phase = 0.0
         self._fading_phase = self._resolve_fading_phase()
         self._pending_gap = "none"
+        self._scanner.reset()
         self._stop_event.clear()
 
     def _resolve_fading_phase(self) -> float:
         """Return starting QSB phase in [0, 2*pi) from setting or RNG."""
-        if self._initial_fading_phase is None:
+        return self._resolve_custom_fading_phase(self._initial_fading_phase)
+
+    def _resolve_custom_fading_phase(self, phase: float | None) -> float:
+        """Return initial QSB phase in [0, 2*pi) from explicit value or RNG."""
+        if phase is None:
             return float(self._rng.uniform(0.0, 2.0 * math.pi))
-        return float(self._initial_fading_phase % (2.0 * math.pi))
+        return float(phase % (2.0 * math.pi))
 
     def close(self) -> None:
         """Close active speaker stream and finalize any open WAV file."""
@@ -533,18 +729,26 @@ class MorseCodeGenerator:
             return None
         return MORSE_CODE_TABLE.get(char.upper())
 
+    @staticmethod
+    def encode_symbol(symbol: str) -> str | None:
+        """Return Morse dot/dah string for a 1-char symbol or <PROSIGN>."""
+        upper = symbol.upper()
+        if len(upper) == 1:
+            return MORSE_CODE_TABLE.get(upper)
+        return PROSIGN_CODE_TABLE.get(upper)
+
     @classmethod
     def encode_text(cls, text: str) -> str:
         """Convert text into space-delimited Morse symbols ('/' for words)."""
         words_out: list[str] = []
         current_word: list[str] = []
-        for ch in text:
-            if ch.isspace():
+        for token in iter_cw_tokens(text):
+            if token.isspace():
                 if current_word:
                     words_out.append(" ".join(current_word))
                     current_word = []
                 continue
-            pattern = cls.encode_char(ch)
+            pattern = cls.encode_symbol(token)
             if pattern is not None:
                 current_word.append(pattern)
         if current_word:
@@ -564,17 +768,46 @@ class MorseCodeGenerator:
         chunks: list[NDArray[np.float32]] = []
         tracker = _SpanAccumulator()
         self._pending_gap = "none"
-        for ch in text:
+        for token in iter_cw_tokens(text):
             had_gap = self._pending_gap != "none"
-            segments = self._iter_char_segments(ch)
-            if ch.isspace():
-                tracker.on_whitespace(ch)
+            segments = self._iter_symbol_segments(token)
+            if token.isspace():
+                tracker.on_whitespace(token)
                 continue
             if segments:
-                tracker.on_encoded_char(ch.upper(), segments, had_gap)
+                tracker.on_encoded_symbol(token.upper(), segments, had_gap)
                 chunks.extend(segments)
         tracker.flush_word()
         self._pending_gap = "none"
+        if not chunks:
+            return np.zeros(0, dtype=np.float32), tracker.spans
+        return np.concatenate(chunks), tracker.spans
+
+    def synthesize_qso_with_spans(
+        self,
+        text: str,
+        parties: tuple[PartyConfig, PartyConfig],
+        turn_delays_s: Sequence[float] | None = None,
+        normalize_prosigns: bool = True,
+    ) -> tuple[NDArray[np.float32], list[AudioSpan]]:
+        """Synthesize two-party QSO audio with turn delays and word spans."""
+        self._validate_parties(parties)
+        prepared = normalize_qso_prosigns(text) if normalize_prosigns else text
+        turns = parse_qso_turns(prepared)
+        delays = self._prepare_turn_delays(turns, turn_delays_s)
+        if not turns:
+            return np.zeros(0, dtype=np.float32), []
+
+        tracker = _SpanAccumulator()
+        saved = (self._wpm, self._tone_hz, self._dah_ratio)
+        try:
+            chunks = list(
+                self._iter_qso_segments(turns, parties, delays, tracker)
+            )
+        finally:
+            self._wpm, self._tone_hz, self._dah_ratio = saved
+            self._pending_gap = "none"
+
         if not chunks:
             return np.zeros(0, dtype=np.float32), tracker.spans
         return np.concatenate(chunks), tracker.spans
@@ -586,7 +819,7 @@ class MorseCodeGenerator:
     ) -> None:
         """Generate and output Morse audio for an in-memory text string."""
         with self._managed_session(output_file):
-            self._emit_chunk(text)
+            self._emit_chunk(text, final=True)
 
     def transmit_text_with_spans(
         self,
@@ -596,16 +829,16 @@ class MorseCodeGenerator:
         """Transmit text to outputs (.wav/.wav.gz/speaker) and return spans."""
         tracker = _SpanAccumulator()
         with self._managed_session(output_file):
-            for ch in text:
+            for token in iter_cw_tokens(text):
                 if self._stop_event.is_set():
                     break
                 had_gap = self._pending_gap != "none"
-                segments = self._iter_char_segments(ch)
-                if ch.isspace():
-                    tracker.on_whitespace(ch)
+                segments = self._iter_symbol_segments(token)
+                if token.isspace():
+                    tracker.on_whitespace(token)
                     continue
                 if segments:
-                    tracker.on_encoded_char(ch.upper(), segments, had_gap)
+                    tracker.on_encoded_symbol(token.upper(), segments, had_gap)
                     for segment in segments:
                         if self._stop_event.is_set():
                             break
@@ -613,20 +846,58 @@ class MorseCodeGenerator:
             tracker.flush_word()
         return tracker.spans
 
+    def transmit_qso_with_spans(
+        self,
+        text: str,
+        parties: tuple[PartyConfig, PartyConfig],
+        output_file: str | Path | None = None,
+        turn_delays_s: Sequence[float] | None = None,
+        normalize_prosigns: bool = True,
+    ) -> list[AudioSpan]:
+        """Transmit two-party QSO audio to outputs and return word spans."""
+        self._validate_parties(parties)
+        prepared = normalize_qso_prosigns(text) if normalize_prosigns else text
+        turns = parse_qso_turns(prepared)
+        delays = self._prepare_turn_delays(turns, turn_delays_s)
+        if not turns:
+            with self._managed_session(output_file):
+                pass
+            return []
+
+        tracker = _SpanAccumulator()
+        saved = (self._wpm, self._tone_hz, self._dah_ratio)
+        with self._managed_session(output_file):
+            try:
+                for segment in self._iter_qso_segments(
+                    turns, parties, delays, tracker
+                ):
+                    if self._stop_event.is_set():
+                        break
+                    self._write_samples(segment)
+            finally:
+                self._wpm, self._tone_hz, self._dah_ratio = saved
+                self._pending_gap = "none"
+        return tracker.spans
+
     def transmit_file(
         self,
         input_path: str | Path,
         output_file: str | Path | None = None,
         encoding: str = "utf-8",
+        normalize_prosigns: bool = False,
     ) -> None:
         """Read text from a file and transmit it as Morse code audio."""
         with (
             self._managed_session(output_file),
             Path(input_path).open("r", encoding=encoding) as handle,
         ):
+            if normalize_prosigns:
+                self._transmit_normalized_lines(handle)
+                return
             while not self._stop_event.is_set():
                 chunk = handle.read(256)
                 if not chunk:
+                    self._emit_chunk("", final=True)
                     break
                 self._emit_chunk(chunk)
 
@@ -635,17 +906,137 @@ class MorseCodeGenerator:
         stream: TextIO | None = None,
         output_file: str | Path | None = None,
         poll_interval: float = 0.05,
+        normalize_prosigns: bool = False,
     ) -> None:
         """Stream characters from stdin, pausing generation when idle."""
         if poll_interval <= 0.0:
             raise ValueError("poll_interval must be positive")
         source = sys.stdin if stream is None else stream
         with self._managed_session(output_file):
+            if normalize_prosigns:
+                self._transmit_normalized_lines(source)
+                return
             fd = self._try_get_fileno(source)
             if fd is not None:
                 self._stream_from_fd(fd, poll_interval)
             else:
                 self._stream_from_textio(source, poll_interval)
+
+    def _transmit_normalized_lines(self, handle: TextIO) -> None:
+        """Stream line-by-line applying QSO prosign word normalization."""
+        for line in handle:
+            if self._stop_event.is_set():
+                break
+            self._emit_chunk(normalize_qso_prosigns(line), final=True)
+
+    def _validate_parties(
+        self,
+        parties: tuple[PartyConfig, PartyConfig],
+    ) -> None:
+        """Validate two-party tuple against generator Nyquist bounds."""
+        if len(parties) != 2:
+            raise ValueError(
+                "parties must contain exactly 2 PartyConfig items, "
+                f"got {len(parties)}"
+            )
+        nyquist = self._sample_rate / 2.0
+        for idx, cfg in enumerate(parties):
+            if not (0.0 < cfg.tone_hz < nyquist):
+                raise ValueError(
+                    f"parties[{idx}].tone_hz must be in (0, {nyquist}), "
+                    f"got {cfg.tone_hz}"
+                )
+
+    def _prepare_turn_delays(
+        self,
+        turns: Sequence[QsoTurn],
+        turn_delays_s: Sequence[float] | None,
+    ) -> list[float]:
+        """Validate explicit turn-switch delays or sample in [0.5, 1.0] s."""
+        num_switches = sum(
+            1
+            for idx in range(1, len(turns))
+            if turns[idx].party_index != turns[idx - 1].party_index
+        )
+        if turn_delays_s is None:
+            return [
+                float(self._rng.uniform(MIN_TURN_DELAY_S, MAX_TURN_DELAY_S))
+                for _ in range(num_switches)
+            ]
+        if len(turn_delays_s) != num_switches:
+            raise ValueError(
+                f"Expected {num_switches} turn_delays_s for party switches, "
+                f"got {len(turn_delays_s)}"
+            )
+        validated: list[float] = []
+        for raw_d in turn_delays_s:
+            val = _validate_finite("turn_delay_s", raw_d)
+            if val <= 0.0:
+                raise ValueError(f"turn_delay_s must be positive, got {val}")
+            validated.append(val)
+        return validated
+
+    def _iter_turn_audio(
+        self,
+        turn: QsoTurn,
+        tracker: _SpanAccumulator,
+    ) -> Iterator[NDArray[np.float32]]:
+        """Yield synthesized audio segments for one QSO turn."""
+        for token in iter_cw_tokens(turn.text):
+            had_gap = self._pending_gap != "none"
+            segments = self._iter_symbol_segments(token)
+            if token.isspace():
+                tracker.on_whitespace(token)
+                continue
+            if segments:
+                tracker.on_encoded_symbol(token.upper(), segments, had_gap)
+                yield from segments
+        tracker.flush_word()
+
+    def _iter_qso_segments(
+        self,
+        turns: Sequence[QsoTurn],
+        parties: tuple[PartyConfig, PartyConfig],
+        delays: Sequence[float],
+        tracker: _SpanAccumulator,
+    ) -> Iterator[NDArray[np.float32]]:
+        """Yield segments across alternating two-party turns and pauses."""
+        tone_phases = [0.0, 0.0]
+        fade_phases = [
+            self._resolve_custom_fading_phase(parties[0].initial_fading_phase),
+            self._resolve_custom_fading_phase(parties[1].initial_fading_phase),
+        ]
+        switch_idx = 0
+        prev_party: int | None = None
+
+        for turn in turns:
+            p_idx = turn.party_index
+            if prev_party is None:
+                tracker.set_turn(turn.line_index, p_idx)
+                self._pending_gap = "none"
+            elif p_idx != prev_party:
+                pause = self._synthesize_segment(delays[switch_idx], False)
+                switch_idx += 1
+                tracker.on_turn_pause(int(pause.size), turn.line_index, p_idx)
+                self._pending_gap = "none"
+                yield pause
+            else:
+                if self._pending_gap == "char":
+                    self._pending_gap = "word"
+                tracker.set_turn(turn.line_index, p_idx)
+
+            cfg = parties[p_idx]
+            self._wpm = cfg.wpm
+            self._tone_hz = cfg.tone_hz
+            self._dah_ratio = cfg.dah_ratio
+            self._tone_phase = tone_phases[p_idx]
+            self._fading_phase = fade_phases[p_idx]
+
+            yield from self._iter_turn_audio(turn, tracker)
+
+            tone_phases[p_idx] = self._tone_phase
+            fade_phases[p_idx] = self._fading_phase
+            prev_party = p_idx
 
     @contextmanager
     def _managed_session(
@@ -657,6 +1048,7 @@ class MorseCodeGenerator:
         managed = self._context_depth == 0
         if managed:
             self._pending_gap = "none"
+            self._scanner.reset()
             target = (
                 Path(output_file)
                 if output_file is not None
@@ -668,6 +1060,7 @@ class MorseCodeGenerator:
         finally:
             if managed:
                 self._pending_gap = "none"
+                self._scanner.reset()
                 self.close()
 
     def _open_outputs(self, target_file: Path | None) -> None:
@@ -701,30 +1094,30 @@ class MorseCodeGenerator:
         if self._speaker_sink is not None:
             self._speaker_sink.write(samples)
 
-    def _emit_chunk(self, chunk: str) -> None:
-        """Emit all characters in a text chunk unless stopped."""
-        for ch in chunk:
+    def _emit_chunk(self, chunk: str, final: bool = False) -> None:
+        """Scan and emit symbols in a text chunk unless stopped."""
+        for token in self._scanner.feed(chunk, final=final):
             if self._stop_event.is_set():
                 break
-            self._emit_char(ch)
+            self._emit_symbol(token)
 
-    def _emit_char(self, char: str) -> None:
-        """Synthesize and write all audio segments for a single character."""
-        for segment in self._iter_char_segments(char):
+    def _emit_symbol(self, symbol: str) -> None:
+        """Synthesize and write all audio segments for a single symbol."""
+        for segment in self._iter_symbol_segments(symbol):
             if self._stop_event.is_set():
                 break
             self._write_samples(segment)
 
-    def _iter_char_segments(self, char: str) -> list[NDArray[np.float32]]:
-        """Build ordered audio segments (leading gap + elements) for char."""
-        if char.isspace():
+    def _iter_symbol_segments(self, symbol: str) -> list[NDArray[np.float32]]:
+        """Build ordered audio segments (leading gap + elements) for symbol."""
+        if symbol.isspace():
             if self._pending_gap == "char":
                 self._pending_gap = "word"
             return []
 
-        pattern = self.encode_char(char)
+        pattern = self.encode_symbol(symbol)
         if pattern is None:
-            logger.debug("Skipping unsupported character: %r", char)
+            logger.debug("Skipping unsupported symbol: %r", symbol)
             return []
 
         segments: list[NDArray[np.float32]] = []
@@ -735,8 +1128,8 @@ class MorseCodeGenerator:
             segments.append(self._synthesize_segment(7.0 * t_dot, False))
 
         last_idx = len(pattern) - 1
-        for idx, symbol in enumerate(pattern):
-            dur = self.dah_duration if symbol == "-" else t_dot
+        for idx, element in enumerate(pattern):
+            dur = self.dah_duration if element == "-" else t_dot
             segments.append(self._synthesize_segment(dur, True))
             if idx < last_idx:
                 segments.append(self._synthesize_segment(t_dot, False))
@@ -864,11 +1257,14 @@ class MorseCodeGenerator:
                 continue
             raw = os.read(fd, 4096)
             if not raw:
-                self._emit_chunk(decoder.decode(b"", final=True))
+                self._emit_chunk(decoder.decode(b"", final=True), final=True)
                 break
             eof_hit, payload = self._split_tty_eof(raw, is_tty)
-            if payload:
-                self._emit_chunk(decoder.decode(payload, final=eof_hit))
+            if payload or eof_hit:
+                self._emit_chunk(
+                    decoder.decode(payload, final=eof_hit),
+                    final=eof_hit,
+                )
             if eof_hit:
                 break
 
@@ -889,11 +1285,12 @@ class MorseCodeGenerator:
         while not self._stop_event.is_set():
             ch = stream.read(1)
             if ch == "":
+                self._emit_chunk("", final=True)
                 break
             if ch is None:
                 time.sleep(poll_interval)
                 continue
-            self._emit_char(ch)
+            self._emit_chunk(ch)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -965,6 +1362,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="QSB signal fading period in seconds (default: 0, off).",
     )
+    parser.add_argument(
+        "--prosigns",
+        action="store_true",
+        help="Send standalone BK, SK, AS, and KN words as single prosigns.",
+    )
     return parser
 
 
@@ -984,9 +1386,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         if args.input is not None:
-            generator.transmit_file(args.input)
+            generator.transmit_file(
+                args.input,
+                normalize_prosigns=args.prosigns,
+            )
         else:
-            generator.transmit_stdin()
+            generator.transmit_stdin(normalize_prosigns=args.prosigns)
     except KeyboardInterrupt:
         generator.stop()
         return 130

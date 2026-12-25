@@ -25,11 +25,18 @@ from morse_generator import (
     DEFAULT_WPM,
     MAX_WPM,
     MORSE_CODE_TABLE,
+    PROSIGN_CODE_TABLE,
     AudioSpan,
     MorseCodeGenerator,
+    PartyConfig,
+    QsoTurn,
     SoundDeviceSink,
+    iter_cw_tokens,
     main,
+    normalize_qso_prosigns,
+    parse_qso_turns,
 )
+from wav_spectrogram import load_wav_mono
 
 
 class FakeAudioSink:
@@ -633,3 +640,316 @@ def test_synthesize_and_transmit_with_spans(tmp_path: Path) -> None:
     tx_spans = clean_gen.transmit_text_with_spans(text, output_file=gz_out)
     assert tx_spans == spans
     assert gz_out.is_file()
+
+
+def test_single_symbol_prosigns_encoding_and_timing() -> None:
+    """Verify <BK>, <SK>, <AS>, <KN> encode as single uninterrupted symbols."""
+    assert PROSIGN_CODE_TABLE == {
+        "<BK>": "-...-.-",
+        "<SK>": "...-.-",
+        "<AS>": ".-...",
+        "<KN>": "-.--.",
+    }
+    assert MorseCodeGenerator.encode_char("<KN>") is None
+    assert MorseCodeGenerator.encode_symbol("A") == ".-"
+    assert MorseCodeGenerator.encode_symbol("<kn>") == "-.--."
+    assert MorseCodeGenerator.encode_symbol("<BK>") == "-...-.-"
+    assert MorseCodeGenerator.encode_symbol("<SK>") == "...-.-"
+    assert MorseCodeGenerator.encode_symbol("<AS>") == ".-..."
+    assert MorseCodeGenerator.encode_symbol("<XX>") is None
+
+    encoded = MorseCodeGenerator.encode_text("DE W1AW <kn> <AS> <bk> <SK>")
+    assert encoded == (
+        "-.. . / .-- .---- .- .-- / -.--. / .-... / -...-.- / ...-.-"
+    )
+
+    gen = MorseCodeGenerator(
+        wpm=20.0,
+        sample_rate=8000,
+        speaker_enabled=False,
+    )
+    dot_n = int(round(gen.dot_duration * gen.sample_rate))
+    pairs = (
+        ("<BK>", "BK", 19),
+        ("<SK>", "SK", 15),
+        ("<AS>", "AS", 11),
+        ("<KN>", "KN", 15),
+    )
+    for prosign, two_letters, expected_dots in pairs:
+        pro_audio, spans = gen.synthesize_with_spans(prosign)
+        pair_audio = gen.synthesize_text(two_letters)
+        assert pro_audio.size == expected_dots * dot_n
+        assert pair_audio.size - pro_audio.size == 2 * dot_n
+        assert len(spans) == 1
+        assert spans[0].text == prosign
+
+    # Malformed or nested '<' sequences must not swallow valid CW letters.
+    assert iter_cw_tokens("E<BAD>E") == ["E", "<", "B", "A", "D", ">", "E"]
+    assert gen.synthesize_text("E<<kn>E").size == (
+        gen.synthesize_text("E<KN>E").size
+    )
+    assert gen.synthesize_text("E<K").size == gen.synthesize_text("EK").size
+
+
+def test_normalize_qso_prosigns_and_saskatchewan_disambiguation() -> None:
+    """Verify QSO prosign word normalization preserves ', SK' province QTHs."""
+    assert normalize_qso_prosigns("") == ""
+    assert normalize_qso_prosigns("\n") == "\n"
+
+    qso_line = (
+        "AB2KC DE VE5LQF = QTH IS SASKATOON, SK = PSE AS = BK + "
+        "AB2KC DE VE5LQF KN\n"
+        "VE5LQF DE AB2KC = TU 73 + VE5LQF DE AB2KC SK\n"
+    )
+    expected = (
+        "AB2KC DE VE5LQF = QTH IS SASKATOON, SK = PSE <AS> = <BK> + "
+        "AB2KC DE VE5LQF <KN>\n"
+        "VE5LQF DE AB2KC = TU 73 + VE5LQF DE AB2KC <SK>\n"
+    )
+    normalized = normalize_qso_prosigns(qso_line)
+    assert normalized == expected
+    assert normalize_qso_prosigns(normalized) == expected
+
+
+def test_streaming_prosign_boundaries_and_cli_flag(tmp_path: Path) -> None:
+    """Verify <PROSIGN> tags across 256-byte file chunks, stdin, and CLI."""
+    gen = MorseCodeGenerator(
+        wpm=25.0,
+        sample_rate=8000,
+        speaker_enabled=False,
+    )
+    # Place '<KN>' straddling byte 256 of transmit_file's 256-char read chunk.
+    prefix = "E " * 127  # 254 chars -> chunk 1 ends with 'E <K' (256 chars)
+    chunked_text = f"{prefix}<KN> T"
+    in_chunked = tmp_path / "chunked.txt"
+    out_chunked = tmp_path / "chunked.wav"
+    in_chunked.write_text(chunked_text, encoding="utf-8")
+    gen.transmit_file(in_chunked, output_file=out_chunked)
+    _, wav_chunked = _read_wav_float(out_chunked)
+    assert wav_chunked.size == gen.synthesize_text(chunked_text).size
+
+    # Character-by-character non-fd stdin stream with pause inside '<SK>'.
+    raw_stream = PausingTextStream("TU <S", "K>")
+    out_stdin = tmp_path / "stdin_prosign.wav"
+    gen.transmit_stdin(
+        stream=cast(TextIO, raw_stream),
+        output_file=out_stdin,
+        poll_interval=0.002,
+    )
+    _, wav_stdin = _read_wav_float(out_stdin)
+    assert wav_stdin.size == gen.synthesize_text("TU <SK>").size
+
+    # CLI --prosigns flag normalizes plain QSO words (KN, SK) from input file.
+    cli_qso = tmp_path / "qso_cli.txt"
+    cli_wav = tmp_path / "qso_cli.wav"
+    cli_qso.write_text("W1AW DE K1ABC KN\nTU SK\n", encoding="utf-8")
+    rc = main(
+        [
+            "--wpm",
+            "25",
+            "--tone",
+            "650",
+            "--sample-rate",
+            "8000",
+            "--no-speaker",
+            "--prosigns",
+            "--input",
+            str(cli_qso),
+            "--output",
+            str(cli_wav),
+        ]
+    )
+    assert rc == 0
+    _, cli_samples = _read_wav_float(cli_wav)
+    assert cli_samples.size == gen.synthesize_text(
+        "W1AW DE K1ABC <KN>\nTU <SK>\n"
+    ).size
+
+
+def test_parse_qso_turns_and_party_validation() -> None:
+    """Verify two-party callsign turn attribution and PartyConfig bounds."""
+    qso_text = (
+        "CQ CQ DE ZS6DVC ZS6DVC + K\n"
+        "ZS6DVC DE N6LQR KN\n"
+        "\n"
+        "N6LQR DE ZS6DVC = RST 599 + N6LQR DE ZS6DVC SK\n"
+        "ZS6DVC DE N6LQR = TU 73 + ZS6DVC DE N6LQR SK\n"
+        "TU E E\n"
+        "E E\n"
+    )
+    turns = parse_qso_turns(qso_text)
+    assert [(t.line_index, t.party_index) for t in turns] == [
+        (0, 0),
+        (1, 1),
+        (3, 0),
+        (4, 1),
+        (5, 0),
+        (6, 1),
+    ]
+    assert all(isinstance(t, QsoTurn) for t in turns)
+
+    with pytest.raises(ValueError, match="wpm"):
+        PartyConfig(wpm=2.0)
+    with pytest.raises(ValueError, match="tone_hz"):
+        PartyConfig(tone_hz=0.0)
+    with pytest.raises(ValueError, match="dah_ratio"):
+        PartyConfig(dah_ratio=-1.0)
+    with pytest.raises(ValueError, match="initial_fading_phase"):
+        PartyConfig(initial_fading_phase=math.nan)
+
+    gen = MorseCodeGenerator(sample_rate=8000, speaker_enabled=False)
+    valid_p = PartyConfig(wpm=20.0, tone_hz=600.0)
+    nyquist_bad = PartyConfig(wpm=20.0, tone_hz=4500.0)
+    with pytest.raises(ValueError, match="tone_hz"):
+        gen.synthesize_qso_with_spans("CQ", (valid_p, nyquist_bad))
+    with pytest.raises(ValueError, match="turn_delays_s"):
+        gen.synthesize_qso_with_spans(
+            "CQ DE W1AW K\nW1AW DE K1ABC KN",
+            (valid_p, valid_p),
+            turn_delays_s=[0.6, 0.8],
+        )
+    with pytest.raises(ValueError, match="positive"):
+        gen.synthesize_qso_with_spans(
+            "CQ DE W1AW K\nW1AW DE K1ABC KN",
+            (valid_p, valid_p),
+            turn_delays_s=[0.0],
+        )
+
+
+def _dominant_freq_hz(samples: NDArray[np.float32], rate: int) -> float:
+    """Return dominant RFFT frequency bin in Hz for a tone slice."""
+    spec = np.abs(np.fft.rfft(samples))
+    freqs = np.fft.rfftfreq(samples.size, d=1.0 / rate)
+    return float(freqs[int(np.argmax(spec))])
+
+
+def test_two_party_qso_tones_speeds_delays_and_noise(tmp_path: Path) -> None:
+    """Verify 2-party tones (500-850 Hz), WPM diff, 0.5-1.0s delays & spans."""
+    rate = 8000
+    party_a = PartyConfig(wpm=18.0, tone_hz=525.0, dah_ratio=3.0)
+    party_b = PartyConfig(wpm=22.5, tone_hz=615.0, dah_ratio=3.1)
+    qso = (
+        "PARIS DE W1AW K\n"
+        "W1AW DE K1ABC PARIS KN\n"
+        "K1ABC DE W1AW = QTH SASKATOON, SK SK\n"
+    )
+    delays = [0.62, 0.88]
+
+    gen = MorseCodeGenerator(
+        wpm=25.0,
+        tone_hz=750.0,
+        dah_ratio=2.8,
+        sample_rate=rate,
+        speaker_enabled=False,
+    )
+    audio, spans = gen.synthesize_qso_with_spans(
+        qso,
+        parties=(party_a, party_b),
+        turn_delays_s=delays,
+    )
+    # Generator base settings must be restored after QSO synthesis.
+    assert gen.wpm == 25.0
+    assert gen.tone_hz == 750.0
+    assert gen.dah_ratio == 2.8
+
+    assert [s.text for s in spans] == [
+        "PARIS",
+        "DE",
+        "W1AW",
+        "K",
+        "W1AW",
+        "DE",
+        "K1ABC",
+        "PARIS",
+        "<KN>",
+        "K1ABC",
+        "DE",
+        "W1AW",
+        "=",
+        "QTH",
+        "SASKATOON,",
+        "SK",
+        "<SK>",
+    ]
+    assert spans[0].party_index == 0
+    assert spans[4].party_index == 1
+    assert spans[9].party_index == 0
+    assert spans[-1].end_sample == audio.size
+
+    # Verify Party A vs Party B speed & dah_ratio match dedicated generators.
+    ref_a = MorseCodeGenerator(
+        wpm=party_a.wpm,
+        tone_hz=party_a.tone_hz,
+        dah_ratio=party_a.dah_ratio,
+        sample_rate=rate,
+        speaker_enabled=False,
+    ).synthesize_text("PARIS")
+    ref_b = MorseCodeGenerator(
+        wpm=party_b.wpm,
+        tone_hz=party_b.tone_hz,
+        dah_ratio=party_b.dah_ratio,
+        sample_rate=rate,
+        speaker_enabled=False,
+    ).synthesize_text("PARIS")
+    assert (spans[0].end_sample - spans[0].start_sample) == ref_a.size
+    assert (spans[7].end_sample - spans[7].start_sample) == ref_b.size
+    assert ref_b.size < ref_a.size
+
+    # Verify exact 0.62 s and 0.88 s turn-switching delays between parties.
+    gap_01 = spans[4].start_sample - spans[3].end_sample
+    gap_12 = spans[9].start_sample - spans[8].end_sample
+    assert gap_01 == int(round(0.62 * rate))
+    assert gap_12 == int(round(0.88 * rate))
+    quiet_turn_gap = audio[spans[3].end_sample : spans[4].start_sample]
+    assert float(np.max(np.abs(quiet_turn_gap))) == 0.0
+
+    # Verify distinct 525 Hz vs 615 Hz carrier pitches in [500, 850] Hz.
+    freq_a = _dominant_freq_hz(
+        audio[spans[0].start_sample : spans[3].end_sample],
+        rate,
+    )
+    freq_b = _dominant_freq_hz(
+        audio[spans[4].start_sample : spans[8].end_sample],
+        rate,
+    )
+    assert abs(freq_a - 525.0) < 4.0
+    assert abs(freq_b - 615.0) < 4.0
+
+    # Verify seeded random turn delays default to [0.5, 1.0] s with continuous
+    # receiver white noise floor during the turn-switching silence.
+    noisy_a = MorseCodeGenerator(
+        sample_rate=rate,
+        snr_db=10.0,
+        seed=909,
+        speaker_enabled=False,
+    )
+    noisy_audio, noisy_spans = noisy_a.synthesize_qso_with_spans(
+        qso,
+        parties=(party_a, party_b),
+    )
+    rand_gap_s = (
+        noisy_spans[4].start_sample - noisy_spans[3].end_sample
+    ) / float(rate)
+    assert 0.5 <= rand_gap_s <= 1.0
+    pause_slice = noisy_audio[
+        noisy_spans[3].end_sample : noisy_spans[4].start_sample
+    ]
+    assert float(np.std(pause_slice)) > 0.05
+
+    gz_path = tmp_path / "two_party.wav.gz"
+    noisy_b = MorseCodeGenerator(
+        sample_rate=rate,
+        snr_db=10.0,
+        seed=909,
+        speaker_enabled=False,
+    )
+    tx_spans = noisy_b.transmit_qso_with_spans(
+        qso,
+        parties=(party_a, party_b),
+        output_file=gz_path,
+    )
+    assert tx_spans == noisy_spans
+    gz_rate, gz_samples = load_wav_mono(gz_path)
+    assert gz_rate == rate
+    assert gz_samples.size == noisy_audio.size
+    assert float(np.max(np.abs(gz_samples - noisy_audio))) < 1e-4
