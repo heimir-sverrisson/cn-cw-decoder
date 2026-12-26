@@ -70,7 +70,7 @@ module tb_phase_f3;
         .REFRESH_INTERVAL (750),
         .CAS_LATENCY      (3),
         .READ_CAPTURE_LAT (5),
-        .MAX_WEIGHT_WORDS (35712)
+        .MAX_WEIGHT_WORDS (35776)
     ) u_sdram_ctrl (
         .clk_sys         (clk),
         .rst_sys_n       (rst_n),
@@ -220,6 +220,70 @@ module tb_phase_f3;
                 decoded_buf[decoded_len] = byte'(char_out);
                 decoded_len = decoded_len + 1;
             end
+            while (busy) begin
+                @(posedge clk);
+                #1;
+                if (char_valid) begin
+                    decoded_buf[decoded_len] = byte'(char_out);
+                    decoded_len = decoded_len + 1;
+                end
+            end
+        end
+    endtask
+
+    // Standalone 60-class prosign burst unit test (<BK>, <SK>, <AS>, <KN>)
+    logic               ps_logit_v;
+    logic [5:0]         ps_logit_ch;
+    logic signed [15:0] ps_logit_val;
+    logic               ps_commit;
+    logic [5:0]         ps_argmax;
+    logic               ps_argmax_v;
+    logic               ps_burst_act;
+    logic [7:0]         ps_char;
+    logic               ps_char_v;
+    byte                ps_buf [0:31];
+    int                 ps_len;
+
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire unused_ps = &{1'b0, ps_argmax, ps_argmax_v, ps_burst_act};
+    /* verilator lint_on UNUSEDSIGNAL */
+
+    ctc_greedy_decoder u_ps_ctc (
+        .clk          (clk),
+        .rst_n        (rst_n),
+        .soft_rst     (soft_rst),
+        .logit_valid  (ps_logit_v),
+        .logit_ch     (ps_logit_ch),
+        .logit_val    (ps_logit_val),
+        .frame_commit (ps_commit),
+        .argmax_id    (ps_argmax),
+        .argmax_valid (ps_argmax_v),
+        .burst_active (ps_burst_act),
+        .char_out     (ps_char),
+        .char_valid   (ps_char_v)
+    );
+
+    always @(posedge clk) begin
+        if (ps_char_v) begin
+            ps_buf[ps_len] <= byte'(ps_char);
+            ps_len         <= ps_len + 1;
+        end
+    end
+
+    task automatic push_synthetic_winner(input logic [5:0] win_id);
+        begin
+            for (int c = 0; c < 60; c = c + 1) begin
+                @(negedge clk);
+                ps_logit_v   = 1'b1;
+                ps_logit_ch  = 6'(c);
+                ps_logit_val = (6'(c) == win_id) ? 16'sd1000 : -16'sd100;
+            end
+            @(negedge clk);
+            ps_logit_v = 1'b0;
+            ps_commit  = 1'b1;
+            @(negedge clk);
+            ps_commit  = 1'b0;
+            repeat (6) @(posedge clk);
         end
     endtask
 
@@ -231,6 +295,11 @@ module tb_phase_f3;
         stft_vec_lo      = 64'd0;
         stft_vec_hi      = 64'd0;
         stft_valid       = 1'b0;
+        ps_logit_v       = 1'b0;
+        ps_logit_ch      = 6'd0;
+        ps_logit_val     = 16'sd0;
+        ps_commit        = 1'b0;
+        ps_len           = 0;
         decoded_len      = 0;
         max_frame_cycles = 0;
 
@@ -244,14 +313,40 @@ module tb_phase_f3;
             run_frame_check(f);
         end
 
-        if (decoded_len != 6
+        if (decoded_len != 8
             || decoded_buf[0] != "C"
             || decoded_buf[1] != "Q"
             || decoded_buf[2] != " "
             || decoded_buf[3] != "C"
-            || decoded_buf[4] != "Q"
-            || decoded_buf[5] != " ") begin
+            || decoded_buf[4] != "C"
+            || decoded_buf[5] != "Q"
+            || decoded_buf[6] != " "
+            || decoded_buf[7] != "C") begin
             $display("FAIL decoded CTC stream (len=%0d)", decoded_len);
+            $fatal(1);
+        end
+
+        // Pass 1b: Verify 60-class single-symbol prosign burst serialization
+        push_synthetic_winner(6'd56); // <BK>
+        push_synthetic_winner(6'd1);  // ' '
+        push_synthetic_winner(6'd57); // <SK>
+        push_synthetic_winner(6'd1);  // ' '
+        push_synthetic_winner(6'd58); // <AS>
+        push_synthetic_winner(6'd1);  // ' '
+        push_synthetic_winner(6'd59); // <KN>
+        if (ps_len != 19
+            || ps_buf[0]  != "<" || ps_buf[1]  != "B"
+            || ps_buf[2]  != "K" || ps_buf[3]  != ">"
+            || ps_buf[4]  != " "
+            || ps_buf[5]  != "<" || ps_buf[6]  != "S"
+            || ps_buf[7]  != "K" || ps_buf[8]  != ">"
+            || ps_buf[9]  != " "
+            || ps_buf[10] != "<" || ps_buf[11] != "A"
+            || ps_buf[12] != "S" || ps_buf[13] != ">"
+            || ps_buf[14] != " "
+            || ps_buf[15] != "<" || ps_buf[16] != "K"
+            || ps_buf[17] != "N" || ps_buf[18] != ">") begin
+            $display("FAIL 60-class prosign CTC burst (len=%0d)", ps_len);
             $fatal(1);
         end
 

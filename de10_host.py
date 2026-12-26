@@ -21,6 +21,7 @@ from numpy.typing import NDArray
 
 from cw_features import FRONTEND_SAMPLE_RATE, StreamingCwFrontend
 from cw_tokenizer import compute_cer
+from morse_generator import normalize_qso_prosigns
 from pack_de10_roms import (
     UFM_MAGIC_U32,
     compute_ufm_hash_u32,
@@ -769,20 +770,22 @@ class De10HostClient:
         return results
 
 
-def _infer_reference_text(
+def infer_reference_text(
     wav_path: Path,
     explicit_ref: Path | None,
 ) -> str | None:
-    """Locate matching samples/NNNN_qso.txt transcript if available."""
+    """Locate matching QSO .txt transcript and normalize prosigns."""
     if explicit_ref is not None:
-        return explicit_ref.read_text(encoding="utf-8").strip()
+        raw = explicit_ref.read_text(encoding="utf-8").strip()
+        return normalize_qso_prosigns(raw)
     name = wav_path.name
     for suffix in (".wav.gz", ".wav"):
         if name.endswith(suffix):
             stem = name[: -len(suffix)]
             cand = Path("samples") / f"{stem}.txt"
             if cand.is_file():
-                return cand.read_text(encoding="utf-8").strip()
+                raw = cand.read_text(encoding="utf-8").strip()
+                return normalize_qso_prosigns(raw)
     return None
 
 
@@ -844,7 +847,7 @@ def _run_pcm_wav_decode(
         audio_dur_s / elapsed_s,
         transcript,
     )
-    ref_txt = _infer_reference_text(args.wav, args.ref_text)
+    ref_txt = infer_reference_text(args.wav, args.ref_text)
     if ref_txt is not None:
         cer = compute_cer(ref_txt, transcript) * 100.0
         logger.info("End-to-end DE10-Lite PCM->Text CER: %.2f%%", cer)
@@ -882,7 +885,7 @@ def _run_host_stft_wav_decode(
         (len(frames) / 125.0) / elapsed_s,
         transcript,
     )
-    ref_txt = _infer_reference_text(args.decode_wav, args.ref_text)
+    ref_txt = infer_reference_text(args.decode_wav, args.ref_text)
     if ref_txt is not None:
         cer = compute_cer(ref_txt, transcript) * 100.0
         logger.info("Hardware DE10-Lite CER vs reference: %.2f%%", cer)

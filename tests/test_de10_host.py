@@ -18,6 +18,7 @@ from de10_host import (
     format_model_load_cmds,
     format_pcm_block_cmds,
     format_stft_frame_cmd,
+    infer_reference_text,
     load_packed_stft_hex,
     load_ufm_hex_words,
     load_wav_pcm16,
@@ -447,3 +448,12 @@ def test_model_upload_status_and_auto_ensure(tmp_path: Path) -> None:
         sent_before = len(fake.sent_lines)
         assert client.ensure_model_loaded(hex_path) == f"{digest:08X}"
         assert len(fake.sent_lines) == sent_before + 1
+
+    ref_file = tmp_path / "ref_qso.txt"
+    ref_file.write_text(
+        "W1AW DE VE5LQF = QTH SASKATOON, SK = BK KN\nTU SK\n",
+        encoding="utf-8",
+    )
+    assert infer_reference_text(tmp_path / "x.wav.gz", ref_file) == (
+        "W1AW DE VE5LQF = QTH SASKATOON, SK = <BK> <KN>\nTU <SK>"
+    )

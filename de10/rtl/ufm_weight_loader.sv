@@ -18,8 +18,8 @@
 module ufm_weight_loader #(
     parameter bit          SIM_SKIP_UFM     = 1'b1,
     parameter              SIM_UFM_HEX      = "rom/weights_ufm_32b.hex",
-    parameter int          SIM_UFM_WORDS    = 80244,
-    parameter logic [31:0] SIM_DEFAULT_HASH = 32'hA633_A439
+    parameter int          SIM_UFM_WORDS    = 80380,
+    parameter logic [31:0] SIM_DEFAULT_HASH = 32'h47FE_1198
 ) (
     input  logic         clk,
     input  logic         rst_n,

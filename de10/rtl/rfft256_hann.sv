@@ -1,5 +1,5 @@
 // Causal 8 kHz 128-Sample Hann Window + 256-Point RFFT Passband Extractor
-// (Bins 17..32 = 531.25 Hz .. 1000.0 Hz, 64-sample hop = 125.0 fps).
+// (Bins 14..29 = 437.50 Hz .. 906.25 Hz, 64-sample hop = 125.0 fps).
 // Fully pipelined 4-stage streaming DFT inner loop (~2,150 cycles = 43 us
 // @ 50 MHz) with registered M9K reads and registered 18x18 DSP multipliers.
 module rfft256_hann (
@@ -210,7 +210,7 @@ module rfft256_hann (
     logic [7:0] n_cnt;
     logic [7:0] tw_phase;
 
-    wire  [5:0] k_val        = 6'd17 + {2'd0, bin_idx};
+    wire  [5:0] k_val        = 6'd14 + {2'd0, bin_idx};
     wire        accept_pcm   = pcm_valid && pcm_ready;
     wire  [6:0] pcm_rd_addr  = win_base + n_cnt[6:0];
     wire  [6:0] hann_rd_addr = n_cnt[6:0];

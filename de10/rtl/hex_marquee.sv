@@ -89,6 +89,8 @@ module hex_marquee (
             "+": ascii_to_seg_ah = 8'b0_1000110;
             "?": ascii_to_seg_ah = 8'b1_1010011;
             "/": ascii_to_seg_ah = 8'b0_1010010;
+            "<": ascii_to_seg_ah = 8'b0_0111001;
+            ">": ascii_to_seg_ah = 8'b0_0001111;
             ".": ascii_to_seg_ah = 8'b1_0000000;
             ",": ascii_to_seg_ah = 8'b1_0000100;
             default: ascii_to_seg_ah = 8'b0_0000000;

@@ -4,9 +4,9 @@
 //
 // Screen Layout (80 cols x 30 rows of 8x16 cells = 640 x 480):
 //   Row  0       (y =   0.. 15): Top Instrument Title & Live Input/Signal Bar
-//   Rows 1..6    (y =  16..111): 16-Bin CW Passband Spectrum (531-1000 Hz)
+//   Rows 1..6    (y =  16..111): 16-Bin CW Passband Spectrum (438-906 Hz)
 //                                with Peak-Hold Caps & 700 Hz Tuning Reticle
-//   Row  7       (y = 112..127): Frequency Scale Ruler (531 Hz .. 1 kHz)
+//   Row  7       (y = 112..127): Frequency Scale Ruler (438 Hz .. 906 Hz)
 //   Rows 8..28   (y = 128..463): 21x80 Hardware-Scrolled Decoded QSO Terminal
 //   Row  29      (y = 464..479): Bottom Controls & Decoded Character Counter
 module vga_cw_console (
@@ -16,7 +16,7 @@ module vga_cw_console (
     input  logic        amber_theme,
     input  logic        adc_sel,
 
-    // Live 16-bin INT8 [0..127] STFT vector (bins 17..32 = 531.25..1000.0 Hz)
+    // Live 16-bin INT8 [0..127] STFT vector (bins 14..29 = 437.50..906.25 Hz)
     input  logic [63:0] stft_vec_lo,
     input  logic [63:0] stft_vec_hi,
     input  logic        stft_valid,
@@ -349,7 +349,7 @@ module vga_cw_console (
         localparam logic [80*8-1:0] STR_R0 =
             " DE10-LITE NEURAL CW DECODER | 8KHZ STFT + INT8 TCN | IN:USB | RX:IDLE          ";
         localparam logic [80*8-1:0] STR_R7 =
-            "  FREQ: 531     594     656  <700HZ>    781     844     906         1KHZ  PASS  ";
+            "  FREQ: 438     500     563     625     <700HZ>     781     844     906HZ PASS  ";
         localparam logic [80*8-1:0] STR_R29 =
             " KEY0:CLEAR | SW1:THEME | CHARS: 0000 | 290K INT8 TCN (16.34S RF) | 640X480@60  ";
         logic [7:0] ch;
@@ -569,7 +569,7 @@ module vga_cw_console (
                             rgb_next = 12'hFC2;
                         else
                             rgb_next = 12'h2E6;
-                    end else if ((spec_bin_idx == 4'd5 || spec_bin_idx == 4'd6)
+                    end else if ((spec_bin_idx == 4'd8 || spec_bin_idx == 4'd9)
                         && (v_cnt_s2 == 10'd24 || v_cnt_s2 == 10'd103)) begin
                         // 700 Hz CW sweet-spot reticle ticks
                         rgb_next = 12'h4DF;
@@ -579,7 +579,7 @@ module vga_cw_console (
                         rgb_next = 12'h135;
                     end else if (spec_sub_x == 5'd0 && spec_bin_idx != 4'd0) begin
                         rgb_next = 12'h013;
-                    end else if (spec_bin_idx == 4'd5 || spec_bin_idx == 4'd6) begin
+                    end else if (spec_bin_idx == 4'd8 || spec_bin_idx == 4'd9) begin
                         rgb_next = 12'h013;
                     end else begin
                         rgb_next = 12'h012;
@@ -589,11 +589,11 @@ module vga_cw_console (
                     rgb_next = font_on ? 12'h79B : 12'h001;
                 end
             end else if (v_cnt_s2 < 10'd128) begin
-                // Row 7: Frequency Scale Bar (531 Hz .. <700HZ> .. 1 kHz)
+                // Row 7: Frequency Scale Bar (438 Hz .. <700HZ> .. 906 Hz)
                 if (v_cnt_s2 == 10'd127) begin
                     rgb_next = 12'h257;
                 end else if (font_on) begin
-                    if (h_cnt_s2 >= 10'd224 && h_cnt_s2 < 10'd288)
+                    if (h_cnt_s2 >= 10'd320 && h_cnt_s2 < 10'd384)
                         rgb_next = 12'h4EF;
                     else
                         rgb_next = 12'h9BD;

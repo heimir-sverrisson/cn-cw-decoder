@@ -118,14 +118,14 @@ def test_c64_and_c128_packing_and_bit_exact_rom_simulation(
     assert summary_128.channels == 128
     assert summary_128.num_blocks == 8
     assert summary_128.num_layers == 34
-    assert summary_128.weight_words_64b == 35712
-    assert summary_128.bias_entries == 4280
+    assert summary_128.weight_words_64b == 35776
+    assert summary_128.bias_entries == 4284
     assert summary_128.fifo_slots_used == 2042
     assert summary_128.golden_frames_verified == 96
 
     sdram_lines = (rom_128 / "weights_sdram_16b.hex").read_text().splitlines()
-    assert len(sdram_lines) == 35712 * 4
-    expected_ufm_words = 4 + 35712 * 2 + 4280 + 4280 + 64 * 4
+    assert len(sdram_lines) == 35776 * 4
+    expected_ufm_words = 4 + 35776 * 2 + 4284 + 4284 + 64 * 4
     ufm_hex_lines = (rom_128 / "weights_ufm_32b.hex").read_text().splitlines()
     assert len(ufm_hex_lines) == expected_ufm_words
     assert int(ufm_hex_lines[0], 16) == 0x43573132
@@ -135,7 +135,7 @@ def test_c64_and_c128_packing_and_bit_exact_rom_simulation(
 
     # Reconstruct 64-bit words from 16-bit SDRAM halfwords and verify equality
     w64_lines = (rom_128 / "weights_64b.hex").read_text().splitlines()
-    for idx in (0, 1, 137, 35711):
+    for idx in (0, 1, 137, 35775):
         rebuilt = (
             int(sdram_lines[4 * idx + 0], 16)
             | (int(sdram_lines[4 * idx + 1], 16) << 16)
@@ -181,7 +181,7 @@ def test_c64_and_c128_packing_and_bit_exact_rom_simulation(
     meta = json.loads((cli_rom / "rom_manifest.json").read_text())
     assert meta["channels"] == 64
     assert meta["num_layers"] == 30
-    assert meta["weight_words_64b"] == 8560
+    assert meta["weight_words_64b"] == 8592
     assert meta["fifo_slots_used"] == 1018
 
     # 3. Channels > 128 must raise a clear ValueError

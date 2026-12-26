@@ -215,7 +215,7 @@ def test_end_to_end_qat_fpga_export_and_golden_vectors(
         assert g_data["pcm16"].dtype == np.int16
         assert g_data["stft_q_i8"].dtype == np.int8
         assert g_data["logits_i16"].dtype == np.int16
-        assert g_data["logits_i16"].shape[1] == 56
+        assert g_data["logits_i16"].shape[1] == 60
         assert "stem_out_q" in g_data
 
     summary = json.loads(
@@ -224,7 +224,7 @@ def test_end_to_end_qat_fpga_export_and_golden_vectors(
         )
     )
     assert summary["num_freq_bins"] == 16
-    assert summary["vocab_size"] == 56
+    assert summary["vocab_size"] == 60
 
     # Verify CLI entry point (PTQ mode --qat-epochs 0) and evaluate_int8_split.
     cli_dir = tmp_path / "fpga_cli"

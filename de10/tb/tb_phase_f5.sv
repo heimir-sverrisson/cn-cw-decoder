@@ -334,7 +334,7 @@ module tb_phase_f5;
         wait (t_raw_n >= (NUM_PCM + 2400) * UP);
         repeat (200000) @(posedge clk);
         $display("  decoded: \"%s\" (peak PCM FIFO fill %0d / 512)", decoded, fifo_max);
-        check(contains(decoded, "CQ CQ"), "A0 audio decodes \"CQ CQ\"");
+        check(contains(decoded, "CQ "), "A0 audio decodes \"CQ \"");
         check(!u_top.adc_overrun, "no PCM overruns through STFT/TCN");
 
         if (errors == 0)

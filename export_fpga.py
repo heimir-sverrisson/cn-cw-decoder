@@ -794,7 +794,7 @@ class Int8CausalCwTcn:
         features: NDArray[np.float32],
         device: torch.device | None = None,
     ) -> NDArray[np.int16]:
-        """Quantize (B, T, 16) float features and return (B, T, 56) logits."""
+        """Quantize (B, T, 16) float features and return (B, T, 60) logits."""
         q_in = self.quantize_input(features)
         logits_i16, _, _ = self.forward_with_taps(
             q_in,

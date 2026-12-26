@@ -77,9 +77,18 @@ module cmd_parser (
     logic       pending_f_ack;
     logic [6:0] pending_f_peak;
 
-    // Single-char queue for autonomous/silent STFT & PCM streaming modes
-    logic [7:0] pending_dec_char;
-    logic       has_pending_dec;
+    // 8-char queue for autonomous/silent STFT, PCM, and 4-char <PROSIGN> bursts
+    logic [7:0] dec_fifo [0:7];
+    logic [2:0] dec_wr_ptr;
+    logic [2:0] dec_rd_ptr;
+    logic [3:0] dec_cnt;
+    wire        has_pending_dec = (dec_cnt != 4'd0);
+    wire        dec_push        = dec_char_valid
+                               && !(tcn_frame_done && pending_f_ack)
+                               && (dec_cnt != 4'd8);
+    wire        dec_pop         = !sending_resp
+                               && has_pending_dec
+                               && !tcn_frame_done;
 
     // Marquee pushing state for "M <text>" command
     logic       pushing_m;
@@ -304,8 +313,12 @@ module cmd_parser (
             w_grp_off        <= 7'd2;
             w_end_off        <= 7'd2;
             w_sub3           <= 2'd0;
-            pending_dec_char <= 8'd0;
-            has_pending_dec  <= 1'b0;
+            dec_wr_ptr       <= 3'd0;
+            dec_rd_ptr       <= 3'd0;
+            dec_cnt          <= 4'd0;
+            for (i = 0; i < 8; i = i + 1) begin
+                dec_fifo[i] <= 8'd0;
+            end
         end else begin
             tx_valid        <= 1'b0;
             soft_rst        <= 1'b0;
@@ -373,40 +386,49 @@ module cmd_parser (
                 end
             end
 
-            // Complete pending "F <32hex>" or queue "D <HH> <C>\n"
-            if (tcn_frame_done) begin
-                if (pending_f_ack) begin
-                    pending_f_ack <= 1'b0;
-                    resp_buf[0]   <= "F";
-                    resp_buf[1]   <= "_";
-                    resp_buf[2]   <= "O";
-                    resp_buf[3]   <= "K";
-                    resp_buf[4]   <= " ";
-                    resp_buf[5]   <= nibble_to_hex(
-                        {1'b0, pending_f_peak[6:4]}
-                    );
-                    resp_buf[6]   <= nibble_to_hex(pending_f_peak[3:0]);
-                    if (dec_char_valid) begin
-                        resp_buf[7]  <= " ";
-                        resp_buf[8]  <= nibble_to_hex(dec_char_in[7:4]);
-                        resp_buf[9]  <= nibble_to_hex(dec_char_in[3:0]);
-                        resp_buf[10] <= " ";
-                        resp_buf[11] <= dec_char_in;
-                        resp_buf[12] <= 8'h0A;
-                        resp_len     <= 7'd13;
-                    end else begin
-                        resp_buf[7]  <= 8'h0A;
-                        resp_len     <= 7'd8;
-                    end
-                    resp_idx     <= 7'd0;
-                    sending_resp <= 1'b1;
-                end else if (dec_char_valid) begin
-                    pending_dec_char <= dec_char_in;
-                    has_pending_dec  <= 1'b1;
+            // Complete pending "F <32hex>" ack when cw_tcn_core finishes frame
+            if (tcn_frame_done && pending_f_ack) begin
+                pending_f_ack <= 1'b0;
+                resp_buf[0]   <= "F";
+                resp_buf[1]   <= "_";
+                resp_buf[2]   <= "O";
+                resp_buf[3]   <= "K";
+                resp_buf[4]   <= " ";
+                resp_buf[5]   <= nibble_to_hex(
+                    {1'b0, pending_f_peak[6:4]}
+                );
+                resp_buf[6]   <= nibble_to_hex(pending_f_peak[3:0]);
+                if (dec_char_valid) begin
+                    resp_buf[7]  <= " ";
+                    resp_buf[8]  <= nibble_to_hex(dec_char_in[7:4]);
+                    resp_buf[9]  <= nibble_to_hex(dec_char_in[3:0]);
+                    resp_buf[10] <= " ";
+                    resp_buf[11] <= dec_char_in;
+                    resp_buf[12] <= 8'h0A;
+                    resp_len     <= 7'd13;
+                end else begin
+                    resp_buf[7]  <= 8'h0A;
+                    resp_len     <= 7'd8;
                 end
+                resp_idx     <= 7'd0;
+                sending_resp <= 1'b1;
             end
 
-            // Drain response buffer or autonomous "D <HH> <C>\n" line to TX
+            // Buffer silent/PCM decoded chars & trailing <PROSIGN> burst bytes
+            if (dec_push) begin
+                dec_fifo[dec_wr_ptr] <= dec_char_in;
+                dec_wr_ptr           <= dec_wr_ptr + 3'd1;
+            end
+            if (dec_pop) begin
+                dec_rd_ptr <= dec_rd_ptr + 3'd1;
+            end
+            case ({dec_push, dec_pop})
+                2'b10:   dec_cnt <= dec_cnt + 4'd1;
+                2'b01:   dec_cnt <= dec_cnt - 4'd1;
+                default: dec_cnt <= dec_cnt;
+            endcase
+
+            // Drain response buffer or queued "D <HH> <C>\n" line to TX
             if (sending_resp) begin
                 if (tx_ready) begin
                     tx_data  <= resp_buf[resp_idx[5:0]];
@@ -417,18 +439,17 @@ module cmd_parser (
                         resp_idx <= resp_idx + 7'd1;
                     end
                 end
-            end else if (has_pending_dec && !tcn_frame_done) begin
-                resp_buf[0]     <= "D";
-                resp_buf[1]     <= " ";
-                resp_buf[2]     <= nibble_to_hex(pending_dec_char[7:4]);
-                resp_buf[3]     <= nibble_to_hex(pending_dec_char[3:0]);
-                resp_buf[4]     <= " ";
-                resp_buf[5]     <= pending_dec_char;
-                resp_buf[6]     <= 8'h0A;
-                resp_len        <= 7'd7;
-                resp_idx        <= 7'd0;
-                sending_resp    <= 1'b1;
-                has_pending_dec <= 1'b0;
+            end else if (dec_pop) begin
+                resp_buf[0]  <= "D";
+                resp_buf[1]  <= " ";
+                resp_buf[2]  <= nibble_to_hex(dec_fifo[dec_rd_ptr][7:4]);
+                resp_buf[3]  <= nibble_to_hex(dec_fifo[dec_rd_ptr][3:0]);
+                resp_buf[4]  <= " ";
+                resp_buf[5]  <= dec_fifo[dec_rd_ptr];
+                resp_buf[6]  <= 8'h0A;
+                resp_len     <= 7'd7;
+                resp_idx     <= 7'd0;
+                sending_resp <= 1'b1;
             end
 
             // Accumulate RX characters until CR or LF
@@ -456,7 +477,9 @@ module cmd_parser (
                             "R", "r": begin
                                 soft_rst        <= 1'b1;
                                 pending_f_ack   <= 1'b0;
-                                has_pending_dec <= 1'b0;
+                                dec_wr_ptr      <= 3'd0;
+                                dec_rd_ptr      <= 3'd0;
+                                dec_cnt         <= 4'd0;
                                 pushing_a       <= 1'b0;
                                 pushing_w       <= 1'b0;
                                 stft_peak_level <= 7'd0;

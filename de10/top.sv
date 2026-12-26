@@ -16,7 +16,7 @@ module top #(
     parameter int SDRAM_INIT_CYCLES = 20000,
     parameter bit SIM_SKIP_UFM      = 1'b1,
     parameter     SIM_UFM_HEX       = "rom/weights_ufm_32b.hex",
-    parameter int SIM_UFM_WORDS     = 80244
+    parameter int SIM_UFM_WORDS     = 80380
 ) (
     input  logic        clk_50,
     input  logic [1:0]  key_n,
@@ -334,7 +334,7 @@ module top #(
         .REFRESH_INTERVAL (750),
         .CAS_LATENCY      (3),
         .READ_CAPTURE_LAT (HW_SDRAM_READ_LAT),
-        .MAX_WEIGHT_WORDS (35712)
+        .MAX_WEIGHT_WORDS (35776)
     ) u_sdram_ctrl (
         .clk_sys         (clk_sys),
         .rst_sys_n       (rst_n),

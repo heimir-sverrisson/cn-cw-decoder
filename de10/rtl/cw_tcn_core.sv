@@ -284,8 +284,10 @@ module cw_tcn_core #(
     );
 
     // -----------------------------------------------------------------------
-    // 56-Class Streaming Argmax + Greedy CTC Collapse Submodule
+    // 60-Class Streaming Argmax + Greedy CTC Collapse Submodule
     // -----------------------------------------------------------------------
+    logic ctc_burst_active;
+
     ctc_greedy_decoder u_ctc (
         .clk          (clk),
         .rst_n        (rst_n),
@@ -296,11 +298,16 @@ module cw_tcn_core #(
         .frame_commit (frame_commit_pulse),
         .argmax_id    (argmax_id),
         .argmax_valid (frame_done),
+        .burst_active (ctc_burst_active),
         .char_out     (char_out),
         .char_valid   (char_valid)
     );
 
-    assign busy = !mem_ready || (state != S_IDLE) || frame_commit_pulse || frame_done;
+    assign busy = !mem_ready
+               || (state != S_IDLE)
+               || frame_commit_pulse
+               || frame_done
+               || ctc_burst_active;
 
     /* verilator lint_off UNUSEDSIGNAL */
     wire unused_bits = &{
