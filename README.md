@@ -1,5 +1,8 @@
 # Causal Neural CW (Morse Code) Decoder & Standalone DE10-Lite FPGA Implementation
 
+<img width="8160" height="6128" alt="cn-screen" src="https://github.com/user-attachments/assets/a9503239-a56d-4f4e-ab14-bab6c97d7d93" />
+
+
 An end-to-end amateur radio **Continuous Wave (CW / Morse code)** audio
 synthesizer, **causal Temporal Convolutional Network (`CausalCwTcn`)** trainer,
 **bit-exact `INT8` (`W8A8`) quantization & RTL export** toolkit, and
@@ -453,6 +456,11 @@ and `A0`):
 leave the Right ring unconnected—or sum Left and Right through two `1 kΩ`
 resistors into `C1`—and connect Sleeve to `GND`. Never short Left and Right
 headphone amplifier outputs directly together.)*
+
+
+<img width="1532" height="2040" alt="cn-analog-circuit_small" src="https://github.com/user-attachments/assets/ed864574-91c4-453d-b630-bf27ea2407a0" />
+
+
 
 #### Electrical Characteristics
 1. **Mid-Scale DC Operating Point**: `R1` (`10 kΩ`) and `R2` (`10 kΩ`) divide
